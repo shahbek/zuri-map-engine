@@ -17,7 +17,7 @@ import simd
 ///   disk, so penumbrae soften as frames accumulate) and two ambient occlusion rays per pixel. The
 ///   resolve takes the darker of these and its raster estimate (trees and street pieces stay in the
 ///   shadow map and screen-space AO) and accumulates over frames as before.
-public nonisolated final class ZuriRayTracing {
+public nonisolated final class ZuriRayTracing: @unchecked Sendable {
     public struct Tile {
         public let key: String
         public let vertices: MTLBuffer
@@ -38,7 +38,7 @@ public nonisolated final class ZuriRayTracing {
     public static let supported: Bool = MTLCreateSystemDefaultDevice().map(isSupported) ?? false
 
     /// Called (main actor) when a build finished, so the map draws again with it.
-    public var onReady: (() -> Void)?
+    public var onReady: (@MainActor @Sendable () -> Void)?
 
     private struct AnchorKey: Equatable {
         let lat: Int64
@@ -235,7 +235,7 @@ public nonisolated final class ZuriRayTracing {
             let ok = cb.status == .completed
             if !ok { print("[RayTracing] \(label) build failed: \(cb.error?.localizedDescription ?? "unknown")") }
             done(ok ? structure : nil)
-            DispatchQueue.main.async { self?.onReady?() }
+            Task { @MainActor [weak self] in self?.onReady?() }
         }
         commandBuffer.commit()
     }
