@@ -101,16 +101,19 @@ public final class ZuriStreetLabels {
         let base = UIFont.systemFont(ofSize: Self.fontSize * 2, weight: .semibold)
         let font = base.fontDescriptor.withDesign(.rounded).map { UIFont(descriptor: $0, size: Self.fontSize * 2) } ?? base
         let white = UIColor.white
-        nonisolated(unsafe) let gpu = device
-        let cityName = Self.cityName
-        let size = Self.atlasSize
-        let cell = Self.cellSize
+        let input = AtlasInput(
+            device: device, names: names, roads: roads,
+            cityName: Self.cityName, size: Self.atlasSize, cell: Self.cellSize,
+            font: font, white: white
+        )
 
         Task { @MainActor [weak self] in
             let built = await Task.detached(priority: .userInitiated) {
-                Self.buildRoadDataAndAtlas(device: gpu, names: names, roads: roads,
-                                           cityName: cityName, size: size, cell: cell,
-                                           font: font, white: white)
+                ZuriStreetLabels.buildRoadDataAndAtlas(
+                    device: input.device, names: input.names, roads: input.roads,
+                    cityName: input.cityName, size: input.size, cell: input.cell,
+                    font: input.font, white: input.white
+                )
             }.value
             guard let self, self.atlasGeneration == gen else { return }
             self.bounds = built.bounds
@@ -125,6 +128,17 @@ public final class ZuriStreetLabels {
     public var isReady: Bool { atlas != nil && !roads.isEmpty && bounds.count == roads.count }
 
     // MARK: Atlas
+
+    private nonisolated struct AtlasInput: @unchecked Sendable {
+        let device: MTLDevice
+        let names: [String]
+        let roads: [ZuriCityRenderer.NamedRoad]
+        let cityName: String
+        let size: Int
+        let cell: Int
+        let font: UIFont
+        let white: UIColor
+    }
 
     private nonisolated struct BuiltAtlas: @unchecked Sendable {
         let bounds: [(low: SIMD2<Float>, high: SIMD2<Float>)]

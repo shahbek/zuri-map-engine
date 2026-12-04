@@ -79,7 +79,7 @@ public final class ZuriCityRenderer {
     }
 
     /// A named road kept on the CPU for street names.
-    public nonisolated struct NamedRoad {
+    public nonisolated struct NamedRoad: Sendable {
         public var roadClass: Int
         public var name: Int
         public var points: [SIMD2<Float>]
