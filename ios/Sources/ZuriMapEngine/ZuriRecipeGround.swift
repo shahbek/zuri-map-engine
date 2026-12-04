@@ -48,7 +48,12 @@ public nonisolated enum ZuriRecipeGround {
         public var c0 = 0.0, c1 = 0.0, c2 = 0.0, c3 = 0.0
         public var ao = 0.0
         public var pat = 0
-        public init() {}
+        public init(px: Double = 0.0, py: Double = 0.0, pz: Double = 0.0, nx: Double = 0.0, ny: Double = 0.0, nz: Double = 0.0, c0: Double = 0.0, c1: Double = 0.0, c2: Double = 0.0, c3: Double = 0.0, ao: Double = 0.0, pat: Int = 0) {
+            self.px = px; self.py = py; self.pz = pz
+            self.nx = nx; self.ny = ny; self.nz = nz
+            self.c0 = c0; self.c1 = c1; self.c2 = c2; self.c3 = c3
+            self.ao = ao; self.pat = pat
+        }
     }
 
     /// Compact pre-clip vertices: positions decoded once, everything else as shipped.

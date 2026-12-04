@@ -58,7 +58,7 @@ public nonisolated final class ZuriRoadSnap: @unchecked Sendable {
         let p = best.p + left * max(half - 1.3, 0.8)
         let g = projection.coordinate(DV2(Double(p.x), Double(p.y)))
         let bearing = atan2(Double(dir.x), Double(dir.y)) * 180 / .pi
-        return (g, bearing < 0 ? bearing + 360 : bearing)
+        return (CLLocationCoordinate2D(latitude: g.latitude, longitude: g.longitude), bearing < 0 ? bearing + 360 : bearing)
     }
     public init() {}
 }
