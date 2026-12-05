@@ -52,8 +52,8 @@ public nonisolated final class ZuriMetalIOLoader: @unchecked Sendable {
         guard !slices.isEmpty else { return [] }
 
         #if !targetEnvironment(simulator)
-        if let ioQueue, let handle = try? device.makeIOHandle(url: url),
-           let cmd = ioQueue.makeCommandBuffer() {
+        if let ioQueue, let handle = try? device.makeIOFileHandle(url: url) {
+            let cmd = ioQueue.makeCommandBuffer()
             var buffers: [MTLBuffer] = []
             buffers.reserveCapacity(slices.count)
             for slice in slices {
@@ -65,6 +65,7 @@ public nonisolated final class ZuriMetalIOLoader: @unchecked Sendable {
                 buffers.append(buf)
             }
             nonisolated(unsafe) let resultBuffers = buffers
+            nonisolated(unsafe) let cancelCmd = cmd
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
                     cmd.addCompletedHandler { done in
@@ -81,7 +82,7 @@ public nonisolated final class ZuriMetalIOLoader: @unchecked Sendable {
                     cmd.commit()
                 }
             } onCancel: {
-                cmd.tryCancel()
+                cancelCmd.tryCancel()
             }
             return resultBuffers
         }
