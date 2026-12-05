@@ -949,7 +949,12 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
                 drawn += ids.count * grid.count / 3
             }
             drawChunks(chunks.fine, cells: cells, mip: mip)
-            drawChunks(chunks.coarse, cells: 8, mip: Swift.max(mip, 4))
+            // The coarse chunks are the ones judged out of view: a safety backdrop for the sphere's
+            // edge from orbit. Once the map is flat and close they are all off screen, so the ~260k
+            // triangles they cost every frame buy nothing (they made the city views run hot).
+            if camera.zoom < 8 || camera.flatness < 0.5 {
+                drawChunks(chunks.coarse, cells: 8, mip: Swift.max(mip, 4))
+            }
             globeTriangles = drawn
             if raised, let depthResetPipeline {
                 encoder.setRenderPipelineState(depthResetPipeline)
