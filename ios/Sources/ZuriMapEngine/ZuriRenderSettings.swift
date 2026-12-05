@@ -55,7 +55,17 @@ public nonisolated enum ZuriQuality: String, CaseIterable, Identifiable, Sendabl
     /// overview city's simple buildings stand in).
     public var detailReach: Double { self == .ultra ? 0.7 : 1.0 }
     /// Holds 30 fps from "fair" heat, before the phone is properly warm.
-    public var capsWhenWarm: Bool { self == .ultra || self == .performance }
+    /// Every preset but Max holds 30 fps from "fair" heat, before the phone is properly warm.
+    public var capsWhenWarm: Bool { self != .max }
+    /// Shadow map size stepped down as the phone heats up (half from "fair", quarter from "serious").
+    public func effectiveShadowMapSize(thermal: ProcessInfo.ThermalState) -> Int {
+        switch thermal {
+        case .nominal: return shadowMapSize
+        case .fair: return max(1024, shadowMapSize / 2)
+        case .serious, .critical: return 1024
+        @unknown default: return max(1024, shadowMapSize / 2)
+        }
+    }
     /// Max only: finer, longer screen-space reflection march.
     public var fineReflections: Bool { self == .max }
     /// Max never drops resolution on its own (heat protection still applies).
@@ -165,11 +175,18 @@ public final class ZuriRenderSettings {
 
     private init() {
         let d = UserDefaults.standard
-        quality = ZuriQuality(rawValue: d.string(forKey: "ZuriQuality") ?? "") ?? .max
+        // One-time thermal migration: earlier builds defaulted to Max with ray tracing, which kept
+        // phones hot. Move everyone once to Medium without ray tracing; later choices stick.
+        if !d.bool(forKey: "ZuriThermalDefaultsV1") {
+            d.set(ZuriQuality.medium.rawValue, forKey: "ZuriQuality")
+            d.set(false, forKey: "ZuriRayTracing")
+            d.set(true, forKey: "ZuriThermalDefaultsV1")
+        }
+        quality = ZuriQuality(rawValue: d.string(forKey: "ZuriQuality") ?? "") ?? .medium
         showsHUD = d.bool(forKey: "ZuriDevHUD")
         metalFX = d.object(forKey: "ZuriMetalFX") as? Bool ?? true
         frameInterpolation = d.object(forKey: "ZuriFrameInterpolation") as? Bool ?? true
-        rayTracing = d.object(forKey: "ZuriRayTracing") as? Bool ?? true
+        rayTracing = d.object(forKey: "ZuriRayTracing") as? Bool ?? false
         mutedLighting = d.bool(forKey: "ZuriMutedLighting")
         dayMood = ZuriLightingMood(rawValue: d.string(forKey: "ZuriDayMood") ?? "") ?? .goldenHour
         nightMood = ZuriLightingMood(rawValue: d.string(forKey: "ZuriNightMood") ?? "") ?? .sodium
