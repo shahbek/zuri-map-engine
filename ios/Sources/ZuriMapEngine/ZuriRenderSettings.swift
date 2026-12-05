@@ -45,10 +45,21 @@ public nonisolated enum ZuriQuality: String, CaseIterable, Identifiable, Sendabl
     /// Off on every preset now: Max at native lighting cost 20+ ms in the resolve on a warm phone.
     public var fullResolutionLighting: Bool { false }
     /// Sun shadow map size in texels.
-    public var shadowMapSize: Int { switch self { case .ultra: 1024; case .performance, .medium: 2048; case .max: 4096 } }
+    public var shadowMapSize: Int { switch self { case .ultra, .performance: 1024; case .medium: 2048; case .max: 4096 } }
     /// Ultra only: no G-buffer, AO / bounce resolve or lamp pools; the main pass reads the sun shadow
     /// map directly (the baked vertex AO stays). Saves a whole second geometry pass every frame.
     public var forwardLighting: Bool { self == .ultra }
+    /// Effective forward-lighting flag accounting for phone heat: steps down to lightweight forward
+    /// shading from `.fair` heat on non-Max presets, and always on `.serious`/`.critical`.
+    public func usesForwardLighting(thermal: ProcessInfo.ThermalState) -> Bool {
+        if forwardLighting { return true }
+        switch thermal {
+        case .nominal: return false
+        case .fair: return self != .max
+        case .serious, .critical: return true
+        @unknown default: return true
+        }
+    }
     /// Ray-traced light is allowed (where the phone supports it and the toggle is on).
     public var allowsRayTracing: Bool { self != .ultra }
     /// Radius of the full building meshes around the view centre, relative to the default (past it the
@@ -175,14 +186,17 @@ public final class ZuriRenderSettings {
 
     private init() {
         let d = UserDefaults.standard
-        // One-time thermal migration: earlier builds defaulted to Max with ray tracing, which kept
-        // phones hot. Move everyone once to Medium without ray tracing; later choices stick.
-        if !d.bool(forKey: "ZuriThermalDefaultsV1") {
-            d.set(ZuriQuality.medium.rawValue, forKey: "ZuriQuality")
+        // One-time thermal migration: older / lower-RAM phones (<= 4.5 GiB, e.g. iPhone 12/13/SE)
+        // default to Performance so they never overheat; newer phones default to Medium without RT.
+        let lowRAM = ProcessInfo.processInfo.physicalMemory <= 4_800_000_000
+        let defaultQuality: ZuriQuality = lowRAM ? .performance : .medium
+        if !d.bool(forKey: "ZuriThermalDefaultsV2") {
+            d.set(defaultQuality.rawValue, forKey: "ZuriQuality")
             d.set(false, forKey: "ZuriRayTracing")
             d.set(true, forKey: "ZuriThermalDefaultsV1")
+            d.set(true, forKey: "ZuriThermalDefaultsV2")
         }
-        quality = ZuriQuality(rawValue: d.string(forKey: "ZuriQuality") ?? "") ?? .medium
+        quality = ZuriQuality(rawValue: d.string(forKey: "ZuriQuality") ?? "") ?? defaultQuality
         showsHUD = d.bool(forKey: "ZuriDevHUD")
         metalFX = d.object(forKey: "ZuriMetalFX") as? Bool ?? true
         frameInterpolation = d.object(forKey: "ZuriFrameInterpolation") as? Bool ?? true
