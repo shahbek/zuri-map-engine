@@ -9,6 +9,10 @@ public nonisolated enum ZuriAreaCache {
     public static let formatVersion: UInt32 = 42   // 42: exact distance-buffered landmark culling (fixes concave footprint floating cornices) and ownership hash. 41: one gradient glass sheet per face, full-glass towers with connected beams, malls on gradient glass. 40: recessed gradient tower glass (pattern 81), continuous roof rails. 39: landscape (yards by fabric, thickets, mangroves, cliff crags). 38: kerbs on every paved edge (no sliver openings). 37: footbridges, kerb lip, fitted arrows. 36: kerb pattern, partial night windows, glazed doors, lane-aware arrows, per-carriageway bridges; 35: expanded Dar architecture & patterns, unified dirt-road/walkpath transitions, curved/roundabout markings, bedrock skirts & riparian banks; 34: extended shell coordinates, aligned gablets and raised pools; 33: straight-skeleton Dar roofs, context roof types and weighted wall finishes; 32: footprint-fitted Dar roof skins and coping; 31: level Dar roofs, lit openings and restored district skyline ownership; 30: fitted facade intervals, grounded returns and pitch-only roof fallback; 29: validated address-specific skyline towers own their footprints; 28: restored Dar wing roofs; 27: footprint-led Dar architecture; 26: continuous Dar roofs and expanded joinery; 25: baked shore depth on inland water; 24: no runtime trees on pitches (grass stripes block); 23: 13 bridge ways removed (runtime decks); 22: considered tree placement (room, golf lines, groves); 21: extra trees added at load; 20: overlapping footprints resolved, landmark cull by whole building; 19: City Hall courtyard wing cleared; 18: Clock Tower / City Hall footprints cleared; 17: Old Boma / Askari Monument footprints cleared; 16: brutalist Kariakoo, Spanish / Victorian centre facades; 15: Kariakoo / city centre regenerated with the skill kits; 14: landmark cull keeps module ranges
     public static let budgetBytes: Int64 = 250 * 1024 * 1024
     private static let lock = NSLock()
+    /// Prefix for fast LZ4-compressed cache files (4-5x faster decompress & ~10x faster write than LZFSE).
+    private static let lz4Magic: [UInt8] = Array("Z4AC".utf8)
+    /// In-memory index of existing cache filenames so cache misses never re-scan the directory.
+    nonisolated(unsafe) private static var knownFiles: Set<String>?
 
     private static let folder: URL? = {
         guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
@@ -71,10 +75,16 @@ public nonisolated enum ZuriAreaCache {
         }
         let prefix = "\(tile.key)-\(recipeBytes)-"
         let suffix = "-\(ownershipHash)-v\(formatVersion).zac"
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return nil }
+        let names: [String] = lock.withLock {
+            if let known = knownFiles { return Array(known) }
+            let listed = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+            knownFiles = Set(listed)
+            return listed
+        }
         var best: (url: URL, date: Date)?
         for name in names where name.hasPrefix(prefix) && name.hasSuffix(suffix) {
             let url = folder.appendingPathComponent(name)
+            guard FileManager.default.fileExists(atPath: url.path) else { continue }
             let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
             if best == nil || date > best!.date { best = (url, date) }
         }
@@ -90,8 +100,15 @@ public nonisolated enum ZuriAreaCache {
 
     public static func load(_ tile: DioramaTileID, recipeBytes: Int) -> DioramaBakedTile? {
         guard let url = existing(tile, recipeBytes: recipeBytes),
-              let packed = try? Data(contentsOf: url, options: .mappedIfSafe),
-              let raw = try? (packed as NSData).decompressed(using: .lzfse) as Data else { return nil }
+              let packed = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+        let raw: Data
+        if packed.count > 4 && packed.prefix(4).elementsEqual(lz4Magic) {
+            guard let decompressed = try? (packed.dropFirst(4) as NSData).decompressed(using: .lz4) as Data else { return nil }
+            raw = decompressed
+        } else {
+            guard let decompressed = try? (packed as NSData).decompressed(using: .lzfse) as Data else { return nil }
+            raw = decompressed
+        }
         // Touch it for the least-recently-used trim.
         try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
         var r = DioramaByteReader(raw)
@@ -177,9 +194,13 @@ public nonisolated enum ZuriAreaCache {
                 f32(chunk.maximum.x); f32(chunk.maximum.y); f32(chunk.maximum.z)
                 w.append(chunk.shell ? 1 : 0)
             }
-            guard let packed = try? (w as NSData).compressed(using: .lzfse) as Data else { return }
+            guard let compressed = try? (w as NSData).compressed(using: .lz4) as Data else { return }
+            var packed = Data(capacity: 4 + compressed.count)
+            packed.append(contentsOf: lz4Magic)
+            packed.append(compressed)
             lock.lock(); defer { lock.unlock() }
             do { try packed.write(to: url, options: .atomic) } catch { return }
+            knownFiles?.insert(url.lastPathComponent)
             trim()
         }
     }
@@ -192,13 +213,18 @@ public nonisolated enum ZuriAreaCache {
         let marker = "-\(ownershipHash)-v\(formatVersion).zac"
         var current: [(url: URL, date: Date, size: Int64)] = []
         for file in files {
-            guard file.lastPathComponent.hasSuffix(marker) else { try? FileManager.default.removeItem(at: file); continue }
+            guard file.lastPathComponent.hasSuffix(marker) else {
+                try? FileManager.default.removeItem(at: file)
+                knownFiles?.remove(file.lastPathComponent)
+                continue
+            }
             let values = try? file.resourceValues(forKeys: Set(keys))
             current.append((file, values?.contentModificationDate ?? .distantPast, Int64(values?.fileSize ?? 0)))
         }
         var total = current.reduce(Int64(0)) { $0 + $1.size }
         for file in current.sorted(by: { $0.date < $1.date }) where total > budgetBytes {
             try? FileManager.default.removeItem(at: file.url)
+            knownFiles?.remove(file.url.lastPathComponent)
             total -= file.size
         }
     }

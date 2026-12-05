@@ -44,15 +44,37 @@ public enum ZuriShaderCache {
 
     /// Starts compiling the provided shader sources in parallel on a background queue.
     public static func prewarm(sources: @escaping @Sendable (MTLDevice) -> [String]) {
+        prewarm(priority: { _ in [] }, background: sources)
+    }
+
+    /// Compiles `priority` sources first (uncontended, e.g. the globe shader needed for frame 1)
+    /// and then compiles `background` sources in parallel so launch rendering is never starved.
+    public static func prewarm(priority: @escaping @Sendable (MTLDevice) -> [String],
+                               background: @escaping @Sendable (MTLDevice) -> [String]) {
         DispatchQueue.global(qos: .userInitiated).async {
             guard let device = MTLCreateSystemDefaultDevice() else { return }
             let start = CFAbsoluteTimeGetCurrent()
-            let list = sources(device)
-            DispatchQueue.concurrentPerform(iterations: list.count) { i in
-                _ = try? library(device, source: list[i])
+            let first = priority(device)
+            if first.count == 1 {
+                _ = try? library(device, source: first[0])
+            } else if !first.isEmpty {
+                DispatchQueue.concurrentPerform(iterations: first.count) { i in
+                    _ = try? library(device, source: first[i])
+                }
             }
-            ZuriPerfLog.launch("all map shaders ready")
-            ZuriPerfLog.log("[Shaders] all map shaders ready in \(Int((CFAbsoluteTimeGetCurrent() - start) * 1000)) ms")
+            let rest = background(device)
+            if !rest.isEmpty {
+                DispatchQueue.global(qos: .utility).async {
+                    DispatchQueue.concurrentPerform(iterations: rest.count) { i in
+                        _ = try? library(device, source: rest[i])
+                    }
+                    ZuriPerfLog.launch("all map shaders ready")
+                    ZuriPerfLog.log("[Shaders] all map shaders ready in \(Int((CFAbsoluteTimeGetCurrent() - start) * 1000)) ms")
+                }
+            } else {
+                ZuriPerfLog.launch("all map shaders ready")
+                ZuriPerfLog.log("[Shaders] all map shaders ready in \(Int((CFAbsoluteTimeGetCurrent() - start) * 1000)) ms")
+            }
         }
     }
 }

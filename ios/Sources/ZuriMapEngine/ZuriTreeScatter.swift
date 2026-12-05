@@ -19,18 +19,19 @@ public nonisolated enum ZuriTreeScatter {
     /// No tree within this many metres of water: the shore band is painted as sand and beach.
     public static let shoreClear: Float = 18
 
-    /// Ground patterns that may carry a tree: land grid and foliage beds. Grass stripes (11) are only
-    /// ever football pitches and the stadium infield, so they block like hard ground (user 2026-11-17:
-    /// no trees on football fields).
-    private static let soft: Set<UInt8> = [9, 15]
-    /// Of those, lawns (parks) where groves may form.
-    private static let grass: Set<UInt8> = [15]
-    /// Golf play (fairway, tee, green): open, but never a tree.
-    private static let play: UInt8 = 30
-    /// Water, pools and the sea: blocked, and the shore band around them stays treeless.
-    private static let water: Set<UInt8> = [12, 25, 26]
-    /// Sand, beach and pavers never carry a tree.
-    private static let sandy: Set<UInt8> = [28, 29]
+    /// Classifies a ground pattern into the 2 m occupancy grid without Set hashing:
+    /// 1 soft (land grid), 2 grass (park lawn), 3 blocked (hard ground / pitches),
+    /// 4 golf play (fairway/tee/green), 5 water or sand (shore clearance).
+    @inline(__always)
+    private static func classify(_ pattern: UInt8) -> UInt8 {
+        switch pattern {
+        case 12, 25, 26, 28, 29: return 5
+        case 30: return 4
+        case 15: return 2
+        case 9: return 1
+        default: return 3
+        }
+    }
 
     /// Appends tree records behind each tree module's range and rewrites the ranges. Returns the new count.
     public static func addTrees(instances: inout Data, count: Int, modules: inout [DioramaBakedTile.ModuleRange],
@@ -51,90 +52,166 @@ public nonisolated enum ZuriTreeScatter {
         // Occupancy grid: 0 unknown (open land outside every surface), 1 soft, 2 grass, 3 blocked, 4 golf play, 5 water or sand.
         let cols = Int(ceil(2 * halfX / cell)), rows = Int(ceil(2 * halfY / cell))
         guard cols > 0, rows > 0, cols * rows < 4_000_000 else { return count }
-        var grid = [UInt8](repeating: 0, count: cols * rows)
+        let gridCount = cols * rows
+        var grid = [UInt8](repeating: 0, count: gridCount)
         let vertexCount = vertices.count / vStride
+        let invCell = 1 / cell
+        var hasGolf = false
 
+        grid.withUnsafeMutableBufferPointer { gbuf in
         vertices.withUnsafeBytes { (vraw: UnsafeRawBufferPointer) in
             indices.withUnsafeBytes { (iraw: UnsafeRawBufferPointer) in
-                guard let vb = vraw.baseAddress, let ib = iraw.baseAddress else { return }
-                func point(_ i: Int) -> SIMD2<Float> {
+                guard let gp = gbuf.baseAddress, let vb = vraw.baseAddress,
+                      let ib = iraw.baseAddress?.assumingMemoryBound(to: UInt32.self) else { return }
+                @inline(__always) func px(_ i: Int) -> Float {
                     let o = i * vStride
-                    let unit: Float = vb.load(fromByteOffset: o + 13, as: UInt8.self) & 128 != 0 ? 0.02 : 0.01
-                    return SIMD2(Float(vb.loadUnaligned(fromByteOffset: o, as: Int16.self)) * unit,
-                                 Float(vb.loadUnaligned(fromByteOffset: o + 2, as: Int16.self)) * unit)
+                    let unit: Float = (vb.load(fromByteOffset: o + 13, as: UInt8.self) & 128) != 0 ? 0.02 : 0.01
+                    return Float(vb.loadUnaligned(fromByteOffset: o, as: Int16.self)) * unit
                 }
-                /// Calls `mark` for every cell whose centre lies in the triangle (or that it touches when thin).
-                func raster(_ a: SIMD2<Float>, _ b: SIMD2<Float>, _ c: SIMD2<Float>, grow: Int, _ mark: (Int) -> Void) {
-                    let lo = simd_min(a, simd_min(b, c)), hi = simd_max(a, simd_max(b, c))
-                    let c0 = max(Int(floor((lo.x + halfX) / cell)) - grow, 0), c1 = min(Int(floor((hi.x + halfX) / cell)) + grow, cols - 1)
-                    let r0 = max(Int(floor((lo.y + halfY) / cell)) - grow, 0), r1 = min(Int(floor((hi.y + halfY) / cell)) + grow, rows - 1)
-                    guard c0 <= c1, r0 <= r1 else { return }
-                    let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
-                    // Walls and other near-vertical parts project to slivers: mark their whole box.
-                    let sliver = abs(area) < 0.5
-                    for r in r0...r1 {
-                        for k in c0...c1 {
-                            if sliver || grow > 0 { mark(r * cols + k); continue }
-                            let p = SIMD2(-halfX + (Float(k) + 0.5) * cell, -halfY + (Float(r) + 0.5) * cell)
-                            let w0 = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
-                            let w1 = (c.x - b.x) * (p.y - b.y) - (c.y - b.y) * (p.x - b.x)
-                            let w2 = (a.x - c.x) * (p.y - c.y) - (a.y - c.y) * (p.x - c.x)
-                            if (w0 >= 0 && w1 >= 0 && w2 >= 0) || (w0 <= 0 && w1 <= 0 && w2 <= 0) { mark(r * cols + k) }
-                        }
+                @inline(__always) func py(_ i: Int) -> Float {
+                    let o = i * vStride
+                    let unit: Float = (vb.load(fromByteOffset: o + 13, as: UInt8.self) & 128) != 0 ? 0.02 : 0.01
+                    return Float(vb.loadUnaligned(fromByteOffset: o + 2, as: Int16.self)) * unit
+                }
+                @inline(__always) func writeGround(_ k: Int, _ value: UInt8) {
+                    if value == 5 { gp[k] = 5 }
+                    else if value == 3 { if gp[k] != 5 { gp[k] = 3 } }
+                    else {
+                        let cur = gp[k]
+                        if cur != 3 && cur != 5 && value > cur { gp[k] = value }
                     }
                 }
                 // Ground: soft first (never downgrading a block), hard surfaces block.
                 var t = 0
                 while t + 2 < groundIndexCount {
-                    let i0 = Int(ib.loadUnaligned(fromByteOffset: t * 4, as: UInt32.self))
-                    let i1 = Int(ib.loadUnaligned(fromByteOffset: t * 4 + 4, as: UInt32.self))
-                    let i2 = Int(ib.loadUnaligned(fromByteOffset: t * 4 + 8, as: UInt32.self))
+                    let i0 = Int(ib[t]), i1 = Int(ib[t + 1]), i2 = Int(ib[t + 2])
                     t += 3
-                    guard i0 < vertexCount, i1 < vertexCount, i2 < vertexCount else { continue }
-                    let pattern = vb.loadUnaligned(fromByteOffset: i0 * vStride + 12, as: UInt8.self)
-                    let wet = water.contains(pattern) || sandy.contains(pattern)
-                    let value: UInt8 = wet ? 5 : pattern == play ? 4 : (soft.contains(pattern) ? (grass.contains(pattern) ? 2 : 1) : 3)
-                    raster(point(i0), point(i1), point(i2), grow: 0) { k in
-                        if value == 5 { grid[k] = 5 } else if value == 3 { if grid[k] != 5 { grid[k] = 3 } }
-                        else if grid[k] != 3 && grid[k] != 5 { grid[k] = max(grid[k], value) }
+                    guard i0 < vertexCount && i1 < vertexCount && i2 < vertexCount else { continue }
+                    let value = classify(vb.load(fromByteOffset: i0 * vStride + 12, as: UInt8.self))
+                    if value == 4 { hasGolf = true }
+                    let ax = px(i0), ay = py(i0)
+                    let bx = px(i1), by = py(i1)
+                    let cx = px(i2), cy = py(i2)
+                    let loX = min(ax, min(bx, cx)), hiX = max(ax, max(bx, cx))
+                    let loY = min(ay, min(by, cy)), hiY = max(ay, max(by, cy))
+                    let c0 = max(Int(floor((loX + halfX) * invCell)), 0)
+                    let c1 = min(Int(floor((hiX + halfX) * invCell)), cols - 1)
+                    let r0 = max(Int(floor((loY + halfY) * invCell)), 0)
+                    let r1 = min(Int(floor((hiY + halfY) * invCell)), rows - 1)
+                    guard c0 <= c1 && r0 <= r1 else { continue }
+                    let abx = bx - ax, aby = by - ay
+                    let area = abx * (cy - ay) - aby * (cx - ax)
+                    if abs(area) < 0.5 {
+                        var r = r0
+                        while r <= r1 {
+                            let rowOff = r * cols
+                            var k = c0
+                            while k <= c1 { writeGround(rowOff + k, value); k += 1 }
+                            r += 1
+                        }
+                    } else {
+                        let bcx = cx - bx, bcy = cy - by
+                        let cax = ax - cx, cay = ay - cy
+                        let dw0x = -aby * cell, dw0y = abx * cell
+                        let dw1x = -bcy * cell, dw1y = bcx * cell
+                        let dw2x = -cay * cell, dw2y = cax * cell
+                        let px0 = -halfX + (Float(c0) + 0.5) * cell
+                        let py0 = -halfY + (Float(r0) + 0.5) * cell
+                        var rowW0 = abx * (py0 - ay) - aby * (px0 - ax)
+                        var rowW1 = bcx * (py0 - by) - bcy * (px0 - bx)
+                        var rowW2 = cax * (py0 - cy) - cay * (px0 - cx)
+                        var r = r0
+                        while r <= r1 {
+                            var w0 = rowW0, w1 = rowW1, w2 = rowW2
+                            var idx = r * cols + c0
+                            var k = c0
+                            while k <= c1 {
+                                if (w0 >= 0 && w1 >= 0 && w2 >= 0) || (w0 <= 0 && w1 <= 0 && w2 <= 0) {
+                                    writeGround(idx, value)
+                                }
+                                w0 += dw0x; w1 += dw1x; w2 += dw2x
+                                idx += 1; k += 1
+                            }
+                            rowW0 += dw0y; rowW1 += dw1y; rowW2 += dw2y
+                            r += 1
+                        }
                     }
                 }
                 // Buildings: every shell triangle blocks its cells plus one ring (2 m clearance).
+                // Since grow == 1 always fills the entire expanded box, no area or edge math is needed.
                 t = groundIndexCount
                 while t + 2 < indexCount {
-                    let i0 = Int(ib.loadUnaligned(fromByteOffset: t * 4, as: UInt32.self))
-                    let i1 = Int(ib.loadUnaligned(fromByteOffset: t * 4 + 4, as: UInt32.self))
-                    let i2 = Int(ib.loadUnaligned(fromByteOffset: t * 4 + 8, as: UInt32.self))
+                    let i0 = Int(ib[t]), i1 = Int(ib[t + 1]), i2 = Int(ib[t + 2])
                     t += 3
-                    guard i0 < vertexCount, i1 < vertexCount, i2 < vertexCount else { continue }
-                    raster(point(i0), point(i1), point(i2), grow: 1) { grid[$0] = 3 }
+                    guard i0 < vertexCount && i1 < vertexCount && i2 < vertexCount else { continue }
+                    let ax = px(i0), ay = py(i0)
+                    let bx = px(i1), by = py(i1)
+                    let cx = px(i2), cy = py(i2)
+                    let loX = min(ax, min(bx, cx)), hiX = max(ax, max(bx, cx))
+                    let loY = min(ay, min(by, cy)), hiY = max(ay, max(by, cy))
+                    let c0 = max(Int(floor((loX + halfX) * invCell)) - 1, 0)
+                    let c1 = min(Int(floor((hiX + halfX) * invCell)) + 1, cols - 1)
+                    let r0 = max(Int(floor((loY + halfY) * invCell)) - 1, 0)
+                    let r1 = min(Int(floor((hiY + halfY) * invCell)) + 1, rows - 1)
+                    guard c0 <= c1 && r0 <= r1 else { continue }
+                    let span = c1 - c0 + 1
+                    var r = r0
+                    while r <= r1 {
+                        memset(gp + r * cols + c0, 3, span)
+                        r += 1
+                    }
                 }
             }
         }
+        }
 
-        // Distance fields in metres (8-neighbour chamfer, two passes).
+        // Distance fields in metres (8-neighbour chamfer, two passes, raw-pointer inner loops).
         func field(_ source: (UInt8) -> Bool) -> [Float] {
-            var d = [Float](repeating: 1e6, count: cols * rows)
-            for k in 0..<(cols * rows) where source(grid[k]) { d[k] = 0 }
+            var d = [Float](repeating: 1e6, count: gridCount)
             let o: Float = cell, g: Float = cell * 1.4142
-            for r in 0..<rows { for k in 0..<cols {
-                let i = r * cols + k; var v = d[i]
-                if k > 0 { v = min(v, d[i - 1] + o) }
-                if r > 0 { v = min(v, d[i - cols] + o); if k > 0 { v = min(v, d[i - cols - 1] + g) }; if k < cols - 1 { v = min(v, d[i - cols + 1] + g) } }
-                d[i] = v
-            } }
-            for r in Swift.stride(from: rows - 1, through: 0, by: -1) { for k in Swift.stride(from: cols - 1, through: 0, by: -1) {
-                let i = r * cols + k; var v = d[i]
-                if k < cols - 1 { v = min(v, d[i + 1] + o) }
-                if r < rows - 1 { v = min(v, d[i + cols] + o); if k < cols - 1 { v = min(v, d[i + cols + 1] + g) }; if k > 0 { v = min(v, d[i + cols - 1] + g) } }
-                d[i] = v
-            } }
+            d.withUnsafeMutableBufferPointer { dbuf in
+            grid.withUnsafeBufferPointer { gbuf in
+                guard let dp = dbuf.baseAddress, let gp = gbuf.baseAddress else { return }
+                for k in 0..<gridCount where source(gp[k]) { dp[k] = 0 }
+                for r in 0..<rows {
+                    let row = r * cols
+                    for k in 0..<cols {
+                        let i = row + k; var v = dp[i]
+                        if k > 0 { let t = dp[i - 1] + o; if t < v { v = t } }
+                        if r > 0 {
+                            let up = i - cols
+                            let t = dp[up] + o; if t < v { v = t }
+                            if k > 0 { let t1 = dp[up - 1] + g; if t1 < v { v = t1 } }
+                            if k < cols - 1 { let t2 = dp[up + 1] + g; if t2 < v { v = t2 } }
+                        }
+                        dp[i] = v
+                    }
+                }
+                var r = rows - 1
+                while r >= 0 {
+                    let row = r * cols
+                    var k = cols - 1
+                    while k >= 0 {
+                        let i = row + k; var v = dp[i]
+                        if k < cols - 1 { let t = dp[i + 1] + o; if t < v { v = t } }
+                        if r < rows - 1 {
+                            let dn = i + cols
+                            let t = dp[dn] + o; if t < v { v = t }
+                            if k < cols - 1 { let t1 = dp[dn + 1] + g; if t1 < v { v = t1 } }
+                            if k > 0 { let t2 = dp[dn - 1] + g; if t2 < v { v = t2 } }
+                        }
+                        dp[i] = v
+                        k -= 1
+                    }
+                    r -= 1
+                }
+            }
+            }
             return d
         }
         let room = field { $0 == 0 || $0 == 3 || $0 == 5 }
         let toShore = field { $0 == 5 }
-        let toPlay = field { $0 == 4 }
-        let hasGolf = grid.contains(4)
+        let toPlay: [Float] = hasGolf ? field { $0 == 4 } : []
         func cellIndex(_ p: SIMD2<Float>) -> Int? {
             let k = Int(floor((p.x + halfX) / cell)), r = Int(floor((p.y + halfY) / cell))
             guard k >= 0, r >= 0, k < cols, r < rows else { return nil }
@@ -223,7 +300,7 @@ public nonisolated enum ZuriTreeScatter {
             for i in Swift.stride(from: spots.count - 1, to: 0, by: -1) { spots.swapAt(i, Int(rng.unit() * Float(i + 1)) % (i + 1)) }
             for q in spots where added < maxAdded {
                 guard let c = cellIndex(q), grid[c] == 1 || grid[c] == 2 else { continue }
-                let r = room[c], dp = toPlay[c]
+                let r = room[c], dp: Float = hasGolf ? toPlay[c] : 1e6
                 if toShore[c] < shoreClear { continue }                 // beaches, sand and the shore band stay open
                 if hasGolf && dp < 5 { continue }                       // fairway, tee and green stay open
                 if hasGolf && dp < 14 {
