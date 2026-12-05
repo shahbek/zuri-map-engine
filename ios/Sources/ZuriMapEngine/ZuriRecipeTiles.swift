@@ -233,7 +233,8 @@ public nonisolated final class ZuriRecipeTiles: @unchecked Sendable {
                     do {
                         work.ground = try ZuriRecipeGround.build(grid: gridColumns, hand: groundColumns,
                                                                  sinkLimitCm: exact ? nil : ZuriRecipeGround.runtimeSinkLimitCm,
-                                                                 skirts: false)
+                                                                 skirts: false,
+                                                                 fastEncode: !exact)
                     }
                     catch { work.groundFailure = String(describing: error) }
                     work.groundMs = (CFAbsoluteTimeGetCurrent() - started) * 1000
@@ -338,6 +339,7 @@ public nonisolated final class ZuriRecipeTiles: @unchecked Sendable {
         // Fewer ground triangles: the land grid sunk under roads and plots is always covered, so it
         // is dropped (never when checking exactness against the reference).
         if !parity {
+            if Task.isCancelled { return nil }
             let kept = Self.cullSunkGround(indices: &indices, groundIndexCount: groundIndexCount, shellIndexCount: shellIndexCount,
                                            vertices: vertices, groundVertexCount: shellBase, heights: heights,
                                            heightSize: heightSize, halfX: halfX, halfY: halfY)
@@ -347,8 +349,10 @@ public nonisolated final class ZuriRecipeTiles: @unchecked Sendable {
                 groundIndexCount = kept
             }
         }
+        let tCull = clock.lap()
 
         if !parity {
+            if Task.isCancelled { return nil }
             let footprints = Self.landmarkFootprints(origin: tile.centre, reach: Double(Swift.max(halfX, halfY)) + 200)
             let removed = Self.cullLandmarkShells(indices: &indices, vertices: vertices, groundIndexCount: groundIndexCount,
                                                   groundVertexCount: shellBase, origin: tile.centre, footprints: footprints)
@@ -356,6 +360,7 @@ public nonisolated final class ZuriRecipeTiles: @unchecked Sendable {
                 indexCount -= removed
                 DioramaProfiler.shared.note("[Recipe] \(tile.key): dropped \(removed / 3) shell triangles inside landmark footprints")
             }
+            if Task.isCancelled { return nil }
             // More, larger trees on open land and around the existing ones (darkened in the shader);
             // before the landmark cull, so none lands inside a landmark.
             let treesBefore = liveInstanceCount
@@ -373,6 +378,8 @@ public nonisolated final class ZuriRecipeTiles: @unchecked Sendable {
                 DioramaProfiler.shared.note("[Recipe] \(tile.key): dropped \(before - liveInstanceCount) instances inside landmark footprints")
             }
         }
+        let tTrees = clock.lap()
+        if Task.isCancelled { return nil }
 
         let (sorted, chunks) = DioramaBakedTile.chunked(indices: indices, vertices: vertices, vertexCount: vertexCount, shellBase: shellBase,
                                                         groundIndexCount: groundIndexCount, halfX: halfX, halfY: halfY)
@@ -382,9 +389,9 @@ public nonisolated final class ZuriRecipeTiles: @unchecked Sendable {
             instanceCount: liveInstanceCount, instances: instances, glows: glows, lightSize: lightSize, light: light,
             heightSize: heightSize, heights: heights, shellBase: shellBase, groundIndexCount: groundIndexCount,
             extras: extras, chunks: chunks)
-        DioramaProfiler.shared.note(String(format: "[Recipe] %@ %@ %.0f KB: decode %.1f ms, jobs %.1f (ground %.1f | shadow %.1f + pools %.1f | shells %.1f + wall sun %.1f %@), join %.1f, chunks %.1f, total %.1f ms",
+        DioramaProfiler.shared.note(String(format: "[Recipe] %@ %@ %.0f KB: decode %.1f ms, jobs %.1f (ground %.1f | shadow %.1f + pools %.1f | shells %.1f + wall sun %.1f %@), join %.1f, cull %.1f, trees %.1f, chunks %.1f, total %.1f ms",
                      tile.key, Self.deviceModel, Double(file.count) / 1024, tDecode, tJobs, work.groundMs, work.shadowMs, work.poolsMs,
-                     work.shellsMs, work.wallMs, work.wallOnGPU ? "GPU" : "CPU", tJoin, tChunks, clock.total))
+                     work.shellsMs, work.wallMs, work.wallOnGPU ? "GPU" : "CPU", tJoin, tCull, tTrees, tChunks, clock.total))
         if parity { checkParity(baked, groundIndices: groundIndexBytes, expected: crcs) }
         else { ZuriAreaCache.store(baked, recipeBytes: file.count) }
         return baked
@@ -663,13 +670,15 @@ public nonisolated final class ZuriRecipeTiles: @unchecked Sendable {
               vertices.count >= groundVertexCount * DioramaBakedTile.vertexStride else { return groundIndexCount }
         let stride = DioramaBakedTile.vertexStride
         let n = Float(heightSize - 1)
-        var kept = 0
+        let inv2HalfX = n / (2 * halfX)
+        let inv2HalfY = n / (2 * halfY)
+        var kept = groundIndexCount
         heights.withUnsafeBufferPointer { hp in
             vertices.withUnsafeBytes { (vraw: UnsafeRawBufferPointer) in
                 indices.withUnsafeMutableBytes { (iraw: UnsafeMutableRawBufferPointer) in
                     guard let vb = vraw.baseAddress, let ib = iraw.baseAddress?.assumingMemoryBound(to: UInt32.self),
                           let h = hp.baseAddress else { return }
-                    func sunk(_ index: UInt32) -> Bool {
+                    @inline(__always) func sunk(_ index: UInt32) -> Bool {
                         let v = Int(index)
                         guard v < groundVertexCount else { return false }
                         let o = v * stride
@@ -677,78 +686,193 @@ public nonisolated final class ZuriRecipeTiles: @unchecked Sendable {
                         let x = Float(vb.loadUnaligned(fromByteOffset: o, as: Int16.self)) * 0.01
                         let y = Float(vb.loadUnaligned(fromByteOffset: o + 2, as: Int16.self)) * 0.01
                         let z = Float(vb.loadUnaligned(fromByteOffset: o + 4, as: Int16.self)) * 0.01
-                        let fx = (x + halfX) / (2 * halfX) * n, fy = (halfY - y) / (2 * halfY) * n
-                        let c = min(max(Int(fx.rounded(.down)), 0), heightSize - 2), r = min(max(Int(fy.rounded(.down)), 0), heightSize - 2)
+                        let fx = (x + halfX) * inv2HalfX, fy = (halfY - y) * inv2HalfY
+                        let c = min(max(Int(fx.rounded(.down)), 0), heightSize - 2)
+                        let r = min(max(Int(fy.rounded(.down)), 0), heightSize - 2)
                         let tx = min(max(fx - Float(c), 0), 1), ty = min(max(fy - Float(r), 0), 1)
-                        let top = h[r * heightSize + c] * (1 - tx) + h[r * heightSize + c + 1] * tx
-                        let bottom = h[(r + 1) * heightSize + c] * (1 - tx) + h[(r + 1) * heightSize + c + 1] * tx
-                        return z < top * (1 - ty) + bottom * ty - 0.11
+                        let r0 = r * heightSize + c
+                        let r1 = r0 + heightSize
+                        let top = h[r0] + (h[r0 + 1] - h[r0]) * tx
+                        let bottom = h[r1] + (h[r1 + 1] - h[r1]) * tx
+                        return z < top + (bottom - top) * ty - 0.11
                     }
-                    // Coverage lattice of every other ground triangle (drain lips and murk collapse
-                    // in the shader, so they cover nothing).
-                    let ox = -halfX - 4, oy = -halfY - 4
-                    let cw = Int((2 * halfX + 8).rounded(.up)) + 1, chh = Int((2 * halfY + 8).rounded(.up)) + 1
-                    var cover = [Bool](repeating: false, count: cw * chh)
-                    func xy(_ index: UInt32) -> SIMD2<Float> {
-                        let o = Int(index) * stride
-                        return SIMD2(Float(vb.loadUnaligned(fromByteOffset: o, as: Int16.self)) * 0.01,
-                                     Float(vb.loadUnaligned(fromByteOffset: o + 2, as: Int16.self)) * 0.01)
-                    }
-                    func covering(_ index: UInt32) -> Bool {
-                        let o = Int(index) * stride
-                        let pat = vb.load(fromByteOffset: o + 12, as: UInt8.self)
-                        if pat == 9 || pat == 26 { return false }
-                        let r = Int(vb.load(fromByteOffset: o + 8, as: UInt8.self)), g = Int(vb.load(fromByteOffset: o + 9, as: UInt8.self))
-                        let b = Int(vb.load(fromByteOffset: o + 10, as: UInt8.self))
-                        func near(_ c: (Int, Int, Int)) -> Bool { abs(r - c.0) <= 2 && abs(g - c.1) <= 2 && abs(b - c.2) <= 2 }
-                        if pat == 0 && (near((189, 183, 174)) || near((125, 140, 82))) { return false }
-                        if pat == 12 && (near((79, 94, 85)) || near((92, 106, 82))) { return false }
-                        return true
-                    }
+
+                    // Pass 1: find candidate sunk pat==9 triangles FIRST (typically <1% of ground).
+                    // If none exist, exit immediately without rasterizing anything.
+                    var sunkTris: [Int] = []
+                    var sunkMinX = Float.greatestFiniteMagnitude, sunkMaxX = -Float.greatestFiniteMagnitude
+                    var sunkMinY = Float.greatestFiniteMagnitude, sunkMaxY = -Float.greatestFiniteMagnitude
                     var t = 0
                     while t + 2 < groundIndexCount {
                         let a = ib[t], b = ib[t + 1], c = ib[t + 2]
-                        t += 3
-                        guard Int(max(a, max(b, c))) < groundVertexCount, covering(a) else { continue }
-                        let pa = xy(a), pb = xy(b), pc = xy(c)
-                        let area = (pb.x - pa.x) * (pc.y - pa.y) - (pb.y - pa.y) * (pc.x - pa.x)
-                        if abs(area) < 1e-6 { continue }
-                        let x0 = max(Int(((min(pa.x, min(pb.x, pc.x)) - ox) - 0.5).rounded(.up)), 0)
-                        let x1 = min(Int(((max(pa.x, max(pb.x, pc.x)) - ox) - 0.5).rounded(.down)), cw - 1)
-                        let y0 = max(Int(((min(pa.y, min(pb.y, pc.y)) - oy) - 0.5).rounded(.up)), 0)
-                        let y1 = min(Int(((max(pa.y, max(pb.y, pc.y)) - oy) - 0.5).rounded(.down)), chh - 1)
-                        if x0 > x1 || y0 > y1 { continue }
-                        let s = area > 0 ? Float(1) : Float(-1)
-                        for yy in y0...y1 {
-                            let py = oy + Float(yy) + 0.5
-                            for xx in x0...x1 {
-                                let px = ox + Float(xx) + 0.5
-                                let e0 = ((pb.x - pa.x) * (py - pa.y) - (pb.y - pa.y) * (px - pa.x)) * s
-                                let e1 = ((pc.x - pb.x) * (py - pb.y) - (pc.y - pb.y) * (px - pb.x)) * s
-                                let e2 = ((pa.x - pc.x) * (py - pc.y) - (pa.y - pc.y) * (px - pc.x)) * s
-                                if e0 >= -1e-4 && e1 >= -1e-4 && e2 >= -1e-4 { cover[yy * cw + xx] = true }
-                            }
+                        let ai = Int(a)
+                        if ai < groundVertexCount && vb.load(fromByteOffset: ai * stride + 12, as: UInt8.self) == 9
+                            && sunk(a) && sunk(b) && sunk(c) {
+                            sunkTris.append(t)
+                            let oa = ai * stride, ob = Int(b) * stride, oc = Int(c) * stride
+                            let ax = Float(vb.loadUnaligned(fromByteOffset: oa, as: Int16.self)) * 0.01
+                            let ay = Float(vb.loadUnaligned(fromByteOffset: oa + 2, as: Int16.self)) * 0.01
+                            let bx = Float(vb.loadUnaligned(fromByteOffset: ob, as: Int16.self)) * 0.01
+                            let by = Float(vb.loadUnaligned(fromByteOffset: ob + 2, as: Int16.self)) * 0.01
+                            let cx = Float(vb.loadUnaligned(fromByteOffset: oc, as: Int16.self)) * 0.01
+                            let cy = Float(vb.loadUnaligned(fromByteOffset: oc + 2, as: Int16.self)) * 0.01
+                            let loX = min(ax, min(bx, cx)), hiX = max(ax, max(bx, cx))
+                            let loY = min(ay, min(by, cy)), hiY = max(ay, max(by, cy))
+                            if loX < sunkMinX { sunkMinX = loX }
+                            if hiX > sunkMaxX { sunkMaxX = hiX }
+                            if loY < sunkMinY { sunkMinY = loY }
+                            if hiY > sunkMaxY { sunkMaxY = hiY }
                         }
+                        t += 3
                     }
-                    func covered(_ a: UInt32, _ b: UInt32, _ c: UInt32) -> Bool {
-                        let pa = xy(a), pb = xy(b), pc = xy(c)
-                        let x0 = max(Int((min(pa.x, min(pb.x, pc.x)) - 1 - ox - 0.5).rounded(.down)), 0)
-                        let x1 = min(Int((max(pa.x, max(pb.x, pc.x)) + 1 - ox - 0.5).rounded(.up)), cw - 1)
-                        let y0 = max(Int((min(pa.y, min(pb.y, pc.y)) - 1 - oy - 0.5).rounded(.down)), 0)
-                        let y1 = min(Int((max(pa.y, max(pb.y, pc.y)) + 1 - oy - 0.5).rounded(.up)), chh - 1)
-                        if x0 > x1 || y0 > y1 { return false }
-                        for yy in y0...y1 { for xx in x0...x1 where !cover[yy * cw + xx] { return false } }
-                        return true
-                    }
+                    guard !sunkTris.isEmpty else { return }
+
+                    // Restrict the 1 m coverage lattice to the tight bounding box of sunk candidates (+2 m margin).
+                    let ox = -halfX - 4, oy = -halfY - 4
+                    let cw = Int((2 * halfX + 8).rounded(.up)) + 1
+                    let chh = Int((2 * halfY + 8).rounded(.up)) + 1
+                    let subX0 = max(Int((sunkMinX - 1 - ox - 0.5).rounded(.down)), 0)
+                    let subX1 = min(Int((sunkMaxX + 1 - ox - 0.5).rounded(.up)), cw - 1)
+                    let subY0 = max(Int((sunkMinY - 1 - oy - 0.5).rounded(.down)), 0)
+                    let subY1 = min(Int((sunkMaxY + 1 - oy - 0.5).rounded(.up)), chh - 1)
+                    guard subX0 <= subX1 && subY0 <= subY1 else { return }
+                    let subW = subX1 - subX0 + 1
+                    let subH = subY1 - subY0 + 1
+                    let subCount = subW * subH
+                    let cover = UnsafeMutablePointer<UInt8>.allocate(capacity: subCount)
+                    cover.initialize(repeating: 0, count: subCount)
+                    defer { cover.deallocate() }
+
+                    let clipMinX = ox + Float(subX0) + 0.5
+                    let clipMaxX = ox + Float(subX1) + 0.5
+                    let clipMinY = oy + Float(subY0) + 0.5
+                    let clipMaxY = oy + Float(subY1) + 0.5
+
+                    // Pass 2: rasterize only covering triangles intersecting the sunk sub-box,
+                    // using raw pointers and incremental edge stepping.
                     t = 0
                     while t + 2 < groundIndexCount {
                         let a = ib[t], b = ib[t + 1], c = ib[t + 2]
-                        if !(sunk(a) && sunk(b) && sunk(c) && covered(a, b, c)) {
-                            ib[kept] = a; ib[kept + 1] = b; ib[kept + 2] = c
-                            kept += 3
-                        }
                         t += 3
+                        let ai = Int(a), bi = Int(b), ci = Int(c)
+                        guard ai < groundVertexCount && bi < groundVertexCount && ci < groundVertexCount else { continue }
+                        let oa = ai * stride
+                        let pat = vb.load(fromByteOffset: oa + 12, as: UInt8.self)
+                        if pat == 9 || pat == 26 { continue }
+                        if pat == 0 || pat == 12 {
+                            let r = Int(vb.load(fromByteOffset: oa + 8, as: UInt8.self))
+                            let g = Int(vb.load(fromByteOffset: oa + 9, as: UInt8.self))
+                            let bl = Int(vb.load(fromByteOffset: oa + 10, as: UInt8.self))
+                            if pat == 0 {
+                                if (abs(r - 189) <= 2 && abs(g - 183) <= 2 && abs(bl - 174) <= 2)
+                                    || (abs(r - 125) <= 2 && abs(g - 140) <= 2 && abs(bl - 82) <= 2) { continue }
+                            } else {
+                                if (abs(r - 79) <= 2 && abs(g - 94) <= 2 && abs(bl - 85) <= 2)
+                                    || (abs(r - 92) <= 2 && abs(g - 106) <= 2 && abs(bl - 82) <= 2) { continue }
+                            }
+                        }
+                        let ob = bi * stride, oc = ci * stride
+                        let pax = Float(vb.loadUnaligned(fromByteOffset: oa, as: Int16.self)) * 0.01
+                        let pbx = Float(vb.loadUnaligned(fromByteOffset: ob, as: Int16.self)) * 0.01
+                        let pcx = Float(vb.loadUnaligned(fromByteOffset: oc, as: Int16.self)) * 0.01
+                        let triMinX = min(pax, min(pbx, pcx))
+                        if triMinX > clipMaxX { continue }
+                        let triMaxX = max(pax, max(pbx, pcx))
+                        if triMaxX < clipMinX { continue }
+                        let pay = Float(vb.loadUnaligned(fromByteOffset: oa + 2, as: Int16.self)) * 0.01
+                        let pby = Float(vb.loadUnaligned(fromByteOffset: ob + 2, as: Int16.self)) * 0.01
+                        let pcy = Float(vb.loadUnaligned(fromByteOffset: oc + 2, as: Int16.self)) * 0.01
+                        let triMinY = min(pay, min(pby, pcy))
+                        if triMinY > clipMaxY { continue }
+                        let triMaxY = max(pay, max(pby, pcy))
+                        if triMaxY < clipMinY { continue }
+
+                        let abx = pbx - pax, aby = pby - pay
+                        let acx = pcx - pax, acy = pcy - pay
+                        let area = abx * acy - aby * acx
+                        if abs(area) < 1e-6 { continue }
+                        let x0 = max(Int(((triMinX - ox) - 0.5).rounded(.up)), subX0)
+                        let x1 = min(Int(((triMaxX - ox) - 0.5).rounded(.down)), subX1)
+                        let y0 = max(Int(((triMinY - oy) - 0.5).rounded(.up)), subY0)
+                        let y1 = min(Int(((triMaxY - oy) - 0.5).rounded(.down)), subY1)
+                        if x0 > x1 || y0 > y1 { continue }
+
+                        let s: Float = area > 0 ? 1 : -1
+                        let e0dx = -aby * s, e0dy = abx * s
+                        let bcx = pcx - pbx, bcy = pcy - pby
+                        let e1dx = -bcy * s, e1dy = bcx * s
+                        let cax = pax - pcx, cay = pay - pcy
+                        let e2dx = -cay * s, e2dy = cax * s
+
+                        let px0 = ox + Float(x0) + 0.5
+                        let py0 = oy + Float(y0) + 0.5
+                        var rowE0 = (abx * (py0 - pay) - aby * (px0 - pax)) * s
+                        var rowE1 = (bcx * (py0 - pby) - bcy * (px0 - pbx)) * s
+                        var rowE2 = (cax * (py0 - pcy) - cay * (px0 - pcx)) * s
+                        var rowOffset = (y0 - subY0) * subW + (x0 - subX0)
+                        let cols = x1 - x0 + 1
+                        for _ in y0...y1 {
+                            var e0 = rowE0, e1 = rowE1, e2 = rowE2
+                            var idx = rowOffset
+                            for _ in 0..<cols {
+                                if e0 >= -1e-4 && e1 >= -1e-4 && e2 >= -1e-4 { cover[idx] = 1 }
+                                e0 += e0dx; e1 += e1dx; e2 += e2dx
+                                idx += 1
+                            }
+                            rowE0 += e0dy; rowE1 += e1dy; rowE2 += e2dy
+                            rowOffset += subW
+                        }
                     }
+
+                    // Pass 3: test coverage ONLY on the small set of sunk candidate triangles, then compact.
+                    var dropTris: [Int] = []
+                    dropTris.reserveCapacity(sunkTris.count)
+                    for tri in sunkTris {
+                        let oa = Int(ib[tri]) * stride, ob = Int(ib[tri + 1]) * stride, oc = Int(ib[tri + 2]) * stride
+                        let pax = Float(vb.loadUnaligned(fromByteOffset: oa, as: Int16.self)) * 0.01
+                        let pay = Float(vb.loadUnaligned(fromByteOffset: oa + 2, as: Int16.self)) * 0.01
+                        let pbx = Float(vb.loadUnaligned(fromByteOffset: ob, as: Int16.self)) * 0.01
+                        let pby = Float(vb.loadUnaligned(fromByteOffset: ob + 2, as: Int16.self)) * 0.01
+                        let pcx = Float(vb.loadUnaligned(fromByteOffset: oc, as: Int16.self)) * 0.01
+                        let pcy = Float(vb.loadUnaligned(fromByteOffset: oc + 2, as: Int16.self)) * 0.01
+                        let x0 = max(Int((min(pax, min(pbx, pcx)) - 1 - ox - 0.5).rounded(.down)), subX0)
+                        let x1 = min(Int((max(pax, max(pbx, pcx)) + 1 - ox - 0.5).rounded(.up)), subX1)
+                        let y0 = max(Int((min(pay, min(pby, pcy)) - 1 - oy - 0.5).rounded(.down)), subY0)
+                        let y1 = min(Int((max(pay, max(pby, pcy)) + 1 - oy - 0.5).rounded(.up)), subY1)
+                        if x0 > x1 || y0 > y1 { continue }
+                        var allCovered = true
+                        var yy = y0
+                        while yy <= y1 && allCovered {
+                            let rowOff = (yy - subY0) * subW
+                            var xx = x0 - subX0
+                            let endX = x1 - subX0
+                            while xx <= endX {
+                                if cover[rowOff + xx] == 0 { allCovered = false; break }
+                                xx += 1
+                            }
+                            yy += 1
+                        }
+                        if allCovered { dropTris.append(tri) }
+                    }
+                    guard !dropTris.isEmpty else { return }
+
+                    // Compact `ib` in place skipping `dropTris` (already sorted ascending).
+                    var write = 0
+                    var read = 0
+                    for drop in dropTris {
+                        let span = drop - read
+                        if span > 0 {
+                            if write != read { memmove(ib + write, ib + read, span * 4) }
+                            write += span
+                        }
+                        read = drop + 3
+                    }
+                    let tail = groundIndexCount - read
+                    if tail > 0 {
+                        if write != read { memmove(ib + write, ib + read, tail * 4) }
+                        write += tail
+                    }
+                    kept = write
                     if kept < groundIndexCount, shellIndexCount > 0 {
                         memmove(ib + kept, ib + groundIndexCount, shellIndexCount * 4)
                     }

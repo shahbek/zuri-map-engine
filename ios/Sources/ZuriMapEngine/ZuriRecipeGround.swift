@@ -56,15 +56,18 @@ public nonisolated enum ZuriRecipeGround {
         }
     }
 
-    /// Compact pre-clip vertices: positions decoded once, everything else as shipped.
+    /// Compact pre-clip vertices: positions decoded once (plus exact integer centimetres for fast
+    /// direct encoding without a Double/octDecode/octEncode round-trip), everything else as shipped.
     private struct Pre {
         var px: [Double], py: [Double], pz: [Double]
+        var pxCm: [Int32], pyCm: [Int32], pzCm: [Int32]
         var n0: [Int8], n1: [Int8]
         var r: [UInt8], g: [UInt8], b: [UInt8], ao: [UInt8], pat: [UInt8]
         var dm: [Int32]
 
         init(count: Int) {
             px = [Double](repeating: 0, count: count); py = px; pz = px
+            pxCm = [Int32](repeating: 0, count: count); pyCm = pxCm; pzCm = pxCm
             n0 = [Int8](repeating: 0, count: count); n1 = n0
             r = [UInt8](repeating: 0, count: count); g = r; b = r; ao = r; pat = r
             dm = [Int32](repeating: 0, count: count)
@@ -79,7 +82,7 @@ public nonisolated enum ZuriRecipeGround {
     }
 
     public static func build(grid g: [ZuriRecipeTiles.Column], hand h: [ZuriRecipeTiles.Column],
-                      sinkLimitCm: Int? = nil, skirts: Bool = false) throws -> Result {
+                      sinkLimitCm: Int? = nil, skirts: Bool = false, fastEncode: Bool = false) throws -> Result {
         guard g.count >= 13, h.count >= 13,
               let head = g[0].doubles(), head.count >= 3,
               let consts = g[1].ints(), consts.count >= 9 else { throw Failure(description: "head or consts columns missing (\(g.count) grid, \(h.count) hand columns)") }
@@ -95,10 +98,13 @@ public nonisolated enum ZuriRecipeGround {
 
         // Step 1: implicit node positions (numpy linspace, then round to the centimetre).
         var axis = [Double](repeating: 0, count: m)
+        var axisCm = [Int32](repeating: 0, count: m)
         let start = -radius, step = (radius - start) / Double(n)
         for i in 0..<m {
             let v = i == n ? radius : Double(i) * step + start
-            axis[i] = (v * 100).rounded(.toNearestOrEven) / 100.0
+            let cm = (v * 100).rounded(.toNearestOrEven)
+            axisCm[i] = Int32(min(max(cm, -2_000_000_000), 2_000_000_000))
+            axis[i] = cm / 100.0
         }
         var landId = [Int32](repeating: -1, count: m * m), waterId = landId
         var nl = 0, no = 0
@@ -109,10 +115,23 @@ public nonisolated enum ZuriRecipeGround {
         var pre = Pre(count: total)
         // A coast node is often both a land and a water vertex: both copies need the position
         // (only the land copy got it before, so every coastal area failed its vertex count).
-        for k in 0..<(m * m) {
-            let x = axis[k % m], y = axis[n - k / m]
-            if land[k] { let id = Int(landId[k]); pre.px[id] = x; pre.py[id] = y }
-            if ocean[k] { let id = Int(waterId[k]); pre.px[id] = x; pre.py[id] = y }
+        for r in 0..<m {
+            let y = axis[n - r], yCm = axisCm[n - r]
+            let row = r * m
+            for c in 0..<m {
+                let k = row + c
+                let x = axis[c], xCm = axisCm[c]
+                if land[k] {
+                    let id = Int(landId[k])
+                    pre.px[id] = x; pre.py[id] = y
+                    pre.pxCm[id] = xCm; pre.pyCm[id] = yCm
+                }
+                if ocean[k] {
+                    let id = Int(waterId[k])
+                    pre.px[id] = x; pre.py[id] = y
+                    pre.pxCm[id] = xCm; pre.pyCm[id] = yCm
+                }
+            }
         }
 
         // Grid triangles that reach the tile, in the baker's order (land quads, then ocean quads);
@@ -120,24 +139,46 @@ public nonisolated enum ZuriRecipeGround {
         var gridTris: [Int32] = []
         gridTris.reserveCapacity(1 << 16)
         var need = [Bool](repeating: false, count: nl + no)
-        for pass in 0..<2 {
-            let mask = pass == 0 ? land : ocean
-            let ids = pass == 0 ? landId : waterId
-            for r in 0..<n {
-                for q in 0..<n {
-                    let kd = r * m + q, kc = kd + 1, ka = kd + m, kb = ka + 1
-                    guard mask[ka] && mask[kb] && mask[kc] && mask[kd] else { continue }
-                    let a = Int(ids[ka]), b = Int(ids[kb]), c = Int(ids[kc]), d = Int(ids[kd])
-                    if touches(pre, a, b, c, hx, hy) {
-                        gridTris.append(Int32(a)); gridTris.append(Int32(b)); gridTris.append(Int32(c))
-                        need[a] = true; need[b] = true; need[c] = true
-                    }
-                    if touches(pre, a, c, d, hx, hy) {
-                        gridTris.append(Int32(a)); gridTris.append(Int32(c)); gridTris.append(Int32(d))
-                        need[a] = true; need[c] = true; need[d] = true
+        pre.px.withUnsafeBufferPointer { pxp in
+        pre.py.withUnsafeBufferPointer { pyp in
+        need.withUnsafeMutableBufferPointer { needp in
+            guard let pxBase = pxp.baseAddress, let pyBase = pyp.baseAddress, let needBase = needp.baseAddress else { return }
+            @inline(__always) func fastTouches(_ a: Int, _ b: Int, _ c: Int) -> Bool {
+                let ax = pxBase[a], bx = pxBase[b], cx = pxBase[c]
+                let loX = min(min(ax, bx), cx), hiX = max(max(ax, bx), cx)
+                guard hiX >= -hx && loX <= hx else { return false }
+                let ay = pyBase[a], by = pyBase[b], cy = pyBase[c]
+                let loY = min(min(ay, by), cy), hiY = max(max(ay, by), cy)
+                return hiY >= -hy && loY <= hy
+            }
+            for pass in 0..<2 {
+                let mask = pass == 0 ? land : ocean
+                let ids = pass == 0 ? landId : waterId
+                mask.withUnsafeBufferPointer { mp in
+                ids.withUnsafeBufferPointer { ip in
+                    guard let mBase = mp.baseAddress, let iBase = ip.baseAddress else { return }
+                    for r in 0..<n {
+                        let rowD = r * m
+                        let rowA = rowD + m
+                        for q in 0..<n {
+                            let kd = rowD + q, kc = kd + 1, ka = rowA + q, kb = ka + 1
+                            guard mBase[ka] && mBase[kb] && mBase[kc] && mBase[kd] else { continue }
+                            let a = Int(iBase[ka]), b = Int(iBase[kb]), c = Int(iBase[kc]), d = Int(iBase[kd])
+                            if fastTouches(a, b, c) {
+                                gridTris.append(Int32(a)); gridTris.append(Int32(b)); gridTris.append(Int32(c))
+                                needBase[a] = true; needBase[b] = true; needBase[c] = true
+                            }
+                            if fastTouches(a, c, d) {
+                                gridTris.append(Int32(a)); gridTris.append(Int32(c)); gridTris.append(Int32(d))
+                                needBase[a] = true; needBase[c] = true; needBase[d] = true
+                            }
+                        }
                     }
                 }
+                }
             }
+        }
+        }
         }
 
         // Steps 1-2: values of the needed nodes (row-major, 2-D predicted), then the sink.
@@ -162,15 +203,19 @@ public nonisolated enum ZuriRecipeGround {
         for k in 0..<(m * m) where landAvail[k] {
             let id = Int(landId[k])
             let cm = z[k] - (sunk[j] ? depth : 0)
+            pre.pzCm[id] = Int32(truncatingIfNeeded: cm)
             pre.pz[id] = Double(cm) / 100.0
             pre.n0[id] = Int8(bitPattern: gn0[j]); pre.n1[id] = Int8(bitPattern: gn1[j])
             pre.r[id] = gr[j]; pre.g[id] = gg[j]; pre.b[id] = gb[j]
             pre.ao[id] = UInt8(clamping: landAO); pre.pat[id] = gpat[j]
             j += 1
         }
+        let oceanZCm = Int32(truncatingIfNeeded: oceanZ)
+        let oceanZM = Double(oceanZ) / 100.0
         for k in 0..<(m * m) where waterAvail[k] {
             let id = Int(waterId[k])
-            pre.pz[id] = Double(oceanZ) / 100.0
+            pre.pzCm[id] = oceanZCm
+            pre.pz[id] = oceanZM
             pre.r[id] = UInt8(clamping: consts[3]); pre.g[id] = UInt8(clamping: consts[4]); pre.b[id] = UInt8(clamping: consts[5])
             pre.ao[id] = UInt8(clamping: oceanAO); pre.pat[id] = UInt8(clamping: oceanPat)
             pre.dm[id] = Int32(truncatingIfNeeded: coast[k])
@@ -188,7 +233,11 @@ public nonisolated enum ZuriRecipeGround {
         let base = nl + no
         for k in 0..<nh {
             let id = base + k
-            pre.px[id] = Double(hxs[k]) / 100.0; pre.py[id] = Double(hys[k]) / 100.0; pre.pz[id] = Double(hzs[k]) / 100.0
+            let hxCm = hxs[k], hyCm = hys[k], hzCm = hzs[k]
+            pre.pxCm[id] = Int32(truncatingIfNeeded: hxCm)
+            pre.pyCm[id] = Int32(truncatingIfNeeded: hyCm)
+            pre.pzCm[id] = Int32(truncatingIfNeeded: hzCm)
+            pre.px[id] = Double(hxCm) / 100.0; pre.py[id] = Double(hyCm) / 100.0; pre.pz[id] = Double(hzCm) / 100.0
             pre.n0[id] = Int8(bitPattern: hn0[k]); pre.n1[id] = Int8(bitPattern: hn1[k])
             pre.r[id] = hr[k]; pre.g[id] = hg[k]; pre.b[id] = hb[k]
             pre.ao[id] = hao[k]; pre.pat[id] = hpat[k]
@@ -203,54 +252,158 @@ public nonisolated enum ZuriRecipeGround {
         var fans: [Int32] = []
         var poly: [Vertex] = [], next: [Vertex] = []
         poly.reserveCapacity(8); next.reserveCapacity(8)
-        @inline(__always) func inside(_ i: Int) -> Bool { abs(pre.px[i]) <= hx && abs(pre.py[i]) <= hy }
-        func consider(_ a: Int, _ b: Int, _ c: Int, known: Bool) {
-            if inside(a) && inside(b) && inside(c) {
-                kept.append(Int32(a)); kept.append(Int32(b)); kept.append(Int32(c))
-                return
+        pre.px.withUnsafeBufferPointer { pxp in
+        pre.py.withUnsafeBufferPointer { pyp in
+            guard let pxBase = pxp.baseAddress, let pyBase = pyp.baseAddress else { return }
+            @inline(__always) func inside(_ i: Int) -> Bool { abs(pxBase[i]) <= hx && abs(pyBase[i]) <= hy }
+            @inline(__always) func touchesFast(_ a: Int, _ b: Int, _ c: Int) -> Bool {
+                let ax = pxBase[a], bx = pxBase[b], cx = pxBase[c]
+                guard max(max(ax, bx), cx) >= -hx && min(min(ax, bx), cx) <= hx else { return false }
+                let ay = pyBase[a], by = pyBase[b], cy = pyBase[c]
+                return max(max(ay, by), cy) >= -hy && min(min(ay, by), cy) <= hy
             }
-            guard known || touches(pre, a, b, c, hx, hy) else { return }
-            poly.removeAll(keepingCapacity: true)
-            poly.append(pre.vertex(a)); poly.append(pre.vertex(b)); poly.append(pre.vertex(c))
-            clip(&poly, &next, hx: hx, hy: hy)
-            guard poly.count >= 3 else { return }
-            let first = total + added.count
-            added.append(contentsOf: poly)
-            for k in 1..<(poly.count - 1) {
-                fans.append(Int32(first)); fans.append(Int32(first + k)); fans.append(Int32(first + k + 1))
+            func consider(_ a: Int, _ b: Int, _ c: Int, known: Bool) {
+                if inside(a) && inside(b) && inside(c) {
+                    kept.append(Int32(a)); kept.append(Int32(b)); kept.append(Int32(c))
+                    return
+                }
+                guard known || touchesFast(a, b, c) else { return }
+                poly.removeAll(keepingCapacity: true)
+                poly.append(pre.vertex(a)); poly.append(pre.vertex(b)); poly.append(pre.vertex(c))
+                clip(&poly, &next, hx: hx, hy: hy)
+                guard poly.count >= 3 else { return }
+                let first = total + added.count
+                added.append(contentsOf: poly)
+                for k in 1..<(poly.count - 1) {
+                    fans.append(Int32(first)); fans.append(Int32(first + k)); fans.append(Int32(first + k + 1))
+                }
+            }
+            gridTris.withUnsafeBufferPointer { gtp in
+                if let gp = gtp.baseAddress {
+                    var t = 0
+                    let end = gtp.count
+                    while t < end {
+                        consider(Int(gp[t]), Int(gp[t + 1]), Int(gp[t + 2]), known: true)
+                        t += 3
+                    }
+                }
+            }
+            hindex.withUnsafeBufferPointer { hip in
+                if let hp = hip.baseAddress {
+                    var t = 0
+                    let end = hip.count
+                    while t < end {
+                        consider(base + hp[t], base + hp[t + 1], base + hp[t + 2], known: false)
+                        t += 3
+                    }
+                }
             }
         }
-        var t = 0
-        while t < gridTris.count {
-            consider(Int(gridTris[t]), Int(gridTris[t + 1]), Int(gridTris[t + 2]), known: true)
-            t += 3
-        }
-        t = 0
-        while t < hindex.count {
-            consider(base + hindex[t], base + hindex[t + 1], base + hindex[t + 2], known: false)
-            t += 3
         }
 
         // Compaction: used vertices in index order, originals first, then the clip's vertices.
         let all = total + added.count
         var remap = [Int32](repeating: -1, count: all)
-        for i in kept { remap[Int(i)] = 0 }
-        for i in fans { remap[Int(i)] = 0 }
         var count = 0
-        for i in 0..<all where remap[i] == 0 { remap[i] = Int32(count); count += 1 }
+        remap.withUnsafeMutableBufferPointer { rp in
+            guard let rb = rp.baseAddress else { return }
+            kept.withUnsafeBufferPointer { kp in
+                if let kb = kp.baseAddress { for i in 0..<kp.count { rb[Int(kb[i])] = 0 } }
+            }
+            fans.withUnsafeBufferPointer { fp in
+                if let fb = fp.baseAddress { for i in 0..<fp.count { rb[Int(fb[i])] = 0 } }
+            }
+            for i in 0..<all where rb[i] == 0 { rb[i] = Int32(count); count += 1 }
+        }
         if flags.count != count {
             // Not fatal: the area still shows, with unflagged vertices treated as raised ground.
             DioramaProfiler.shared.note("[Recipe] ground: used vertices \(count) but \(flags.count) ground flags (\(kept.count / 3) kept, \(fans.count / 3) fan triangles, \(added.count) clip vertices, \(total) pre-clip)")
         }
 
         // Step 5: the 16-byte vertex.
-        var indices = [UInt32](repeating: 0, count: kept.count + fans.count)
-        for (k, i) in kept.enumerated() { indices[k] = UInt32(remap[Int(i)]) }
-        for (k, i) in fans.enumerated() { indices[kept.count + k] = UInt32(remap[Int(i)]) }
+        let keptCount = kept.count
+        let baseIndexCount = keptCount + fans.count
+        var indices = [UInt32](repeating: 0, count: baseIndexCount)
+        indices.withUnsafeMutableBufferPointer { ip in
+        remap.withUnsafeBufferPointer { rp in
+            guard let ib = ip.baseAddress, let rb = rp.baseAddress else { return }
+            kept.withUnsafeBufferPointer { kp in
+                if let kb = kp.baseAddress { for k in 0..<kp.count { ib[k] = UInt32(rb[Int(kb[k])]) } }
+            }
+            fans.withUnsafeBufferPointer { fp in
+                if let fb = fp.baseAddress { for k in 0..<fp.count { ib[keptCount + k] = UInt32(rb[Int(fb[k])]) } }
+            }
+        }
+        }
+
+        // Fast runtime path: write unclipped pre-clip vertices directly to the 16-byte vertex buffer
+        // without allocating a ~24 MB `[Vertex]` array or round-tripping octDecode -> octEncode.
+        if fastEncode && !skirts {
+            var vertices = Data(count: count * DioramaBakedTile.vertexStride)
+            let flagCount = flags.count
+            let stride = DioramaBakedTile.vertexStride
+            let oceanPatU8 = UInt8(clamping: oceanPattern)
+            vertices.withUnsafeMutableBytes { (out: UnsafeMutableRawBufferPointer) in
+            remap.withUnsafeBufferPointer { rp in
+            flags.withUnsafeBufferPointer { flp in
+            pre.pxCm.withUnsafeBufferPointer { pxp in
+            pre.pyCm.withUnsafeBufferPointer { pyp in
+            pre.pzCm.withUnsafeBufferPointer { pzp in
+            pre.n0.withUnsafeBufferPointer { n0p in
+            pre.n1.withUnsafeBufferPointer { n1p in
+            pre.r.withUnsafeBufferPointer { rcp in
+            pre.g.withUnsafeBufferPointer { gcp in
+            pre.b.withUnsafeBufferPointer { bcp in
+            pre.ao.withUnsafeBufferPointer { aop in
+            pre.pat.withUnsafeBufferPointer { patp in
+            pre.dm.withUnsafeBufferPointer { dmp in
+                guard let rb = rp.baseAddress,
+                      let pxb = pxp.baseAddress, let pyb = pyp.baseAddress, let pzb = pzp.baseAddress,
+                      let n0b = n0p.baseAddress, let n1b = n1p.baseAddress,
+                      let rcb = rcp.baseAddress, let gcb = gcp.baseAddress, let bcb = bcp.baseAddress,
+                      let aob = aop.baseAddress, let patb = patp.baseAddress, let dmb = dmp.baseAddress else { return }
+                let flb = flp.baseAddress
+                @inline(__always) func clamp16(_ v: Int32) -> Int16 {
+                    Int16(v < -32767 ? -32767 : (v > 32767 ? 32767 : v))
+                }
+                for i in 0..<total {
+                    let k = Int(rb[i])
+                    if k < 0 { continue }
+                    let o = k * stride
+                    out.storeBytes(of: clamp16(pxb[i]).littleEndian, toByteOffset: o, as: Int16.self)
+                    out.storeBytes(of: clamp16(pyb[i]).littleEndian, toByteOffset: o + 2, as: Int16.self)
+                    out.storeBytes(of: clamp16(pzb[i]).littleEndian, toByteOffset: o + 4, as: Int16.self)
+                    out.storeBytes(of: n0b[i], toByteOffset: o + 6, as: Int8.self)
+                    out.storeBytes(of: n1b[i], toByteOffset: o + 7, as: Int8.self)
+                    out.storeBytes(of: rcb[i], toByteOffset: o + 8, as: UInt8.self)
+                    out.storeBytes(of: gcb[i], toByteOffset: o + 9, as: UInt8.self)
+                    out.storeBytes(of: bcb[i], toByteOffset: o + 10, as: UInt8.self)
+                    out.storeBytes(of: aob[i], toByteOffset: o + 11, as: UInt8.self)
+                    let pat = patb[i]
+                    out.storeBytes(of: pat, toByteOffset: o + 12, as: UInt8.self)
+                    let flag: UInt8 = (k < flagCount && flb![k]) ? 1 : 0
+                    out.storeBytes(of: flag, toByteOffset: o + 13, as: UInt8.self)
+                    var pad: UInt16 = 32768
+                    if pat == oceanPatU8 || pat == 12 {
+                        let d = dmb[i] &+ 32768
+                        pad = UInt16(d < 0 ? 0 : (d > 65535 ? 65535 : d))
+                    }
+                    out.storeBytes(of: pad.littleEndian, toByteOffset: o + 14, as: UInt16.self)
+                }
+                for idx in 0..<added.count {
+                    let k = Int(rb[total + idx])
+                    if k < 0 { continue }
+                    let flag: UInt8 = (k < flagCount && flb![k]) ? 1 : 0
+                    store(added[idx], flag: flag, at: k * stride, into: out)
+                }
+            } } } } } } } } } } } } }
+            }
+            return Result(vertices: vertices, indices: indices, baseVertexCount: count, baseIndexCount: baseIndexCount)
+        }
+
         var used: [Vertex] = []
         used.reserveCapacity(count)
         for i in 0..<all where remap[i] >= 0 { used.append(i < total ? pre.vertex(i) : added[i - total]) }
-        let baseIndexCount = indices.count
         let skirt = skirts ? edgeSkirts(used, indices, hx: hx, hy: hy, oceanPat: oceanPat, oceanZ: Double(oceanZ) / 100.0) : ([], [])
         let totalCount = count + skirt.0.count
         var vertices = Data(count: totalCount * DioramaBakedTile.vertexStride)
@@ -326,25 +479,35 @@ public nonisolated enum ZuriRecipeGround {
     /// `unpredict2d`: W + N - NW when all three are available, else W, else N, else 0.
     private static func unpredict(_ residuals: [Int], avail: [Bool], m: Int) -> [Int]? {
         var z = [Int](repeating: 0, count: m * m)
+        let resCount = residuals.count
+        var ok = true
         var k = 0
-        for r in 0..<m {
-            for c in 0..<m {
-                let i = r * m + c
-                guard avail[i] else { continue }
-                guard k < residuals.count else { return nil }
-                let w = c > 0 && avail[i - 1]
-                let nn = r > 0 && avail[i - m]
-                let nw = r > 0 && c > 0 && avail[i - m - 1]
-                let p: Int
-                if w && nn && nw { p = z[i - 1] + z[i - m] - z[i - m - 1] }
-                else if w { p = z[i - 1] }
-                else if nn { p = z[i - m] }
-                else { p = 0 }
-                z[i] = p + residuals[k]
-                k += 1
+        z.withUnsafeMutableBufferPointer { zp in
+        avail.withUnsafeBufferPointer { ap in
+        residuals.withUnsafeBufferPointer { rp in
+            guard let zb = zp.baseAddress, let ab = ap.baseAddress, let rb = rp.baseAddress else { ok = false; return }
+            for r in 0..<m {
+                let row = r * m
+                for c in 0..<m {
+                    let i = row + c
+                    if !ab[i] { continue }
+                    if k >= resCount { ok = false; return }
+                    let w = c > 0 && ab[i - 1]
+                    let nn = r > 0 && ab[i - m]
+                    let nw = r > 0 && c > 0 && ab[i - m - 1]
+                    let p: Int
+                    if w && nn && nw { p = zb[i - 1] + zb[i - m] - zb[i - m - 1] }
+                    else if w { p = zb[i - 1] }
+                    else if nn { p = zb[i - m] }
+                    else { p = 0 }
+                    zb[i] = p + rb[k]
+                    k += 1
+                }
             }
         }
-        return k == residuals.count ? z : nil
+        }
+        }
+        return (ok && k == resCount) ? z : nil
     }
 
     /// Sutherland-Hodgman against x >= -hx, x <= hx, y >= -hy, y <= hy (bake.clip_to_square).
