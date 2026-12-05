@@ -28,10 +28,21 @@ public nonisolated enum ZuriAreaCache {
 
     /// Deterministic digest of landmark ownership outlines so adding or adjusting a landmark
     /// footprint always invalidates cached expanded tiles without a manual formatVersion bump.
+    /// Computed once (it ran on every cache lookup); only remembered once the host has supplied outlines.
+    private static let hashLock = NSLock()
+    nonisolated(unsafe) private static var cachedOwnershipHash: String?
     private static var ownershipHash: String {
+        if let cached = hashLock.withLock({ cachedOwnershipHash }) { return cached }
+        let outlines = ZuriMapEngineHooks.landmarkOutlines()
+        let value = computeOwnershipHash(outlines)
+        if !outlines.isEmpty { hashLock.withLock { cachedOwnershipHash = value } }
+        return value
+    }
+
+    private static func computeOwnershipHash(_ outlines: [ZuriLandmarkOutline]) -> String {
         var h: UInt32 = 2166136261
         func mix(_ byte: UInt8) { h ^= UInt32(byte); h &*= 16777619 }
-        for site in ZuriMapEngineHooks.landmarkOutlines() {
+        for site in outlines {
             for b in site.id.utf8 { mix(b) }
             mix(0xFF)
             for pt in site.ring where pt.count >= 2 {
