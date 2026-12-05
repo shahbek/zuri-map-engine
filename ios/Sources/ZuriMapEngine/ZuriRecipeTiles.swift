@@ -23,26 +23,114 @@ public nonisolated final class ZuriRecipeTiles: @unchecked Sendable {
 
     /// Recipe files shipped in the app, by area.
     public let index: [DioramaTileID: URL]
-    public var available: Set<DioramaTileID> { Set(index.keys) }
+    /// Every area with a recipe: shipped, already downloaded, or listed by the hosted pack.
+    public var available: Set<DioramaTileID> {
+        lock.lock(); defer { lock.unlock() }
+        return Set(index.keys).union(downloaded.keys).union(remote.keys)
+    }
+    /// Called (on any thread) when the hosted catalogue adds areas, so the host can refresh coverage.
+    public nonisolated(unsafe) var onCatalogUpdated: (@Sendable () -> Void)?
 
     private let lock = NSLock()
     private var checked: Set<DioramaTileID> = []
+    /// Recipes downloaded earlier into Application Support.
+    private var downloaded: [DioramaTileID: URL] = [:]
+    /// Recipes listed by the hosted pack but not on the phone yet.
+    private var remote: [DioramaTileID: ZuriMapDataFile] = [:]
+    /// One download per area at a time; later callers wait for the same task.
+    private var inFlight: [DioramaTileID: Task<URL?, Never>] = [:]
+
+    private static func tileID(_ name: String) -> DioramaTileID? {
+        let parts = name.split(separator: "_")
+        guard parts.count == 3, parts[0] == "z16", let x = Int(parts[1]), let y = Int(parts[2]) else { return nil }
+        return DioramaTileID(z: 16, x: x, y: y)
+    }
 
     private init() {
         var urls = Bundle.main.urls(forResourcesWithExtension: "zrt", subdirectory: nil) ?? []
         urls += Bundle.main.urls(forResourcesWithExtension: "zrt", subdirectory: "RecipeTiles") ?? []
         var found: [DioramaTileID: URL] = [:]
         for url in urls {
-            let parts = url.deletingPathExtension().lastPathComponent.split(separator: "_")
-            guard parts.count == 3, parts[0] == "z16", let x = Int(parts[1]), let y = Int(parts[2]) else { continue }
-            found[DioramaTileID(z: 16, x: x, y: y)] = url
+            guard let id = Self.tileID(url.deletingPathExtension().lastPathComponent) else { continue }
+            found[id] = url
         }
         index = found
+        // Recipes streamed in earlier sessions.
+        let root = ZuriMapDataClient.shared.localDirectory(for: ZuriMapEngineHooks.hostedRecipeRegion)
+        if let shards = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) {
+            for shard in shards {
+                guard let files = try? FileManager.default.contentsOfDirectory(at: shard, includingPropertiesForKeys: nil) else { continue }
+                for url in files where url.pathExtension == "zrt" {
+                    guard let id = Self.tileID(url.deletingPathExtension().lastPathComponent), found[id] == nil else { continue }
+                    downloaded[id] = url
+                }
+            }
+        }
+    }
+
+    /// Local file of an area's recipe (shipped or downloaded); nil when it still has to be fetched.
+    public func recipeURL(_ tile: DioramaTileID) -> URL? {
+        if let url = index[tile] { return url }
+        lock.lock(); defer { lock.unlock() }
+        return downloaded[tile]
+    }
+
+    /// Loads the hosted pack's catalogue so areas outside the shipped set can stream in on demand.
+    /// Downloads nothing by itself.
+    public func refreshRemoteCatalog(region: String = ZuriMapEngineHooks.hostedRecipeRegion) async {
+        guard ZuriMapEngineHooks.hostedRecipeStreamingEnabled,
+              let catalog = try? await ZuriMapDataClient.shared.catalog(region: region) else { return }
+        var added = false
+        lock.lock()
+        for file in catalog.files where file.f.hasSuffix(".zrt") {
+            guard let id = Self.tileID((file.f as NSString).deletingPathExtension) else { continue }
+            if index[id] != nil { continue }
+            if let local = downloaded[id] {
+                // A newer revision of a downloaded recipe replaces it on next use.
+                let size = (try? local.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+                if size == file.b { continue }
+                downloaded[id] = nil
+            }
+            if remote[id] == nil { added = true }
+            remote[id] = file
+        }
+        lock.unlock()
+        if added { onCatalogUpdated?() }
+    }
+
+    /// Makes sure an area's recipe is on the phone, downloading (SHA-256 verified) only that one
+    /// file when it is missing. Returns the local URL, or nil when it is unavailable offline.
+    @discardableResult
+    public func ensureRecipe(_ tile: DioramaTileID) async -> URL? {
+        if let url = recipeURL(tile) { return url }
+        lock.lock()
+        if let task = inFlight[tile] { lock.unlock(); return await task.value }
+        guard ZuriMapEngineHooks.hostedRecipeStreamingEnabled, let file = remote[tile] else { lock.unlock(); return nil }
+        let region = ZuriMapEngineHooks.hostedRecipeRegion
+        let task = Task<URL?, Never>(priority: .utility) {
+            guard let data = try? await ZuriMapDataClient.shared.fetchFile(file, region: region) else { return nil }
+            let dir = ZuriMapDataClient.shared.localDirectory(for: region).appendingPathComponent(file.d, isDirectory: true)
+            let url = dir.appendingPathComponent(file.f)
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                try data.write(to: url, options: .atomic)
+            } catch { return nil }
+            DioramaProfiler.shared.note("[Recipe] \(tile.key) streamed (\(data.count / 1024) KB)")
+            return url
+        }
+        inFlight[tile] = task
+        lock.unlock()
+        let url = await task.value
+        lock.lock()
+        inFlight[tile] = nil
+        if let url { downloaded[tile] = url; remote[tile] = nil }
+        lock.unlock()
+        return url
     }
 
     /// The recipe's size in bytes (part of the area cache key).
     public func recipeBytes(_ tile: DioramaTileID) -> Int? {
-        guard let url = index[tile] else { return nil }
+        guard let url = recipeURL(tile) else { return nil }
         return (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
     }
 
@@ -56,7 +144,7 @@ public nonisolated final class ZuriRecipeTiles: @unchecked Sendable {
 
     /// Expands the area's recipe. Nil (with a `[Recipe]` log line) when there is none or it is malformed.
     public func expand(_ tile: DioramaTileID) -> DioramaBakedTile? {
-        guard let url = index[tile] else { return nil }
+        guard let url = recipeURL(tile) else { return nil }
         var clock = Clock()
         guard let file = try? Data(contentsOf: url, options: .mappedIfSafe) else {
             DioramaProfiler.shared.note("[Recipe] \(tile.key): unreadable"); return nil
