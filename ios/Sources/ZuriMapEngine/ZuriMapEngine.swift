@@ -3,7 +3,7 @@ import Foundation
 /// Zuri 3D Map Engine — reusable Apple Metal 3D city renderer, globe, lighting,
 /// shaders, tile formats and shared hosted map-data client.
 public nonisolated enum ZuriMapEngine {
-    public static let version = "0.6.0"
+    public static let version = "0.7.0"
 }
 
 /// Footprint of a bespoke landmark owned by the host app so procedural recipe
@@ -20,27 +20,58 @@ public nonisolated struct ZuriLandmarkOutline: Sendable {
     }
 }
 
-/// The city the app serves: drawn as an outline on the globe and named by its 3D label.
+/// The zone the app serves: a geographic outline drawn on the globe and map, named by its 3D label.
 public nonisolated struct ZuriServiceArea: Sendable, Equatable {
+    /// Where the 3D label stands and where taps on it fly to.
     public var latitude: Double
     public var longitude: Double
-    /// Radius of the outline circle in kilometres.
+    /// Radius in kilometres; used only when `outline` is empty (a circle is then drawn).
     public var radiusKm: Double
     /// Text of the 3D label (stroke-font letters A–Z and spaces).
     public var label: String
+    /// The zone's boundary as (latitude, longitude) vertices in order, not closed. Edges that run over
+    /// water are hidden, so the sea side may be traced loosely offshore and the coast closes the shape.
+    public var outline: [SIMD2<Double>]
 
     public init(latitude: Double, longitude: Double, radiusKm: Double, label: String) {
         self.latitude = latitude
         self.longitude = longitude
         self.radiusKm = radiusKm
         self.label = label
+        self.outline = []
     }
 
-    /// True when a coordinate is inside the outline.
+    public init(label: String, labelAt centre: SIMD2<Double>, outline: [SIMD2<Double>]) {
+        self.latitude = centre.x
+        self.longitude = centre.y
+        self.radiusKm = 0
+        self.label = label
+        self.outline = outline
+    }
+
+    /// The boundary used for drawing and hit tests: the outline, or a 64-sided circle.
+    public var polygon: [SIMD2<Double>] {
+        if outline.count >= 3 { return outline }
+        guard radiusKm > 0 else { return [] }
+        let kLat = radiusKm / 111.32, kLon = radiusKm / (111.32 * cos(latitude * .pi / 180))
+        return (0..<64).map { i in
+            let a = Double(i) / 64 * 2 * .pi
+            return SIMD2(latitude + kLat * sin(a), longitude + kLon * cos(a))
+        }
+    }
+
+    /// True when a coordinate is inside the zone.
     public func contains(latitude lat: Double, longitude lon: Double) -> Bool {
-        let dLat = (lat - latitude) * 111.32
-        let dLon = (lon - longitude) * 111.32 * cos(latitude * .pi / 180)
-        return (dLat * dLat + dLon * dLon).squareRoot() <= radiusKm
+        let ring = polygon
+        guard ring.count >= 3 else { return false }
+        var inside = false
+        var j = ring.count - 1
+        for i in 0..<ring.count {
+            let a = ring[i], b = ring[j]
+            if (a.x > lat) != (b.x > lat), lon < (b.y - a.y) * (lat - a.x) / (b.x - a.x) + a.y { inside.toggle() }
+            j = i
+        }
+        return inside
     }
 }
 
@@ -54,7 +85,8 @@ public nonisolated enum ZuriMapEngineHooks {
         landmarkOutlinesProvider()
     }
 
-    /// Service area outlined on the globe and named by its 3D label. Defaults to Dar es Salaam.
+    /// Service area outlined on the globe and named by its 3D label. Defaults to a Dar es Salaam circle;
+    /// the host app sets the real launch-zone outline.
     public nonisolated(unsafe) static var serviceArea = ZuriServiceArea(
         latitude: -6.8160, longitude: 39.2800, radiusKm: 45, label: "DAR ES SALAAM")
 

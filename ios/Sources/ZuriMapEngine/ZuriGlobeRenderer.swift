@@ -42,8 +42,11 @@ public nonisolated struct ZuriGlobeUniforms {
     public var h1: SIMD4<Float> = .zero
     public var h2: SIMD4<Float> = .zero
     public var h3: SIMD4<Float> = .zero
-    /// The app's service area outline: latitude, longitude (degrees), radius (km), 0.
+    /// The app's service area: label latitude, longitude (degrees), 1 when its outline field is bound,
+    /// w the globe height mip.
     public var serviceArea: SIMD4<Float> = .zero
+    /// The service area outline field's box: south, west, north, east (degrees).
+    public var areaBox: SIMD4<Float> = .zero
     public init() {}
 }
 
@@ -137,6 +140,10 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
     private var land: MTLTexture?
     private var tanzania: MTLTexture?
     public private(set) var darCoast: MTLTexture?
+    /// Signed distance to the service area outline in km (negative inside), over `areaFieldBox`.
+    private var areaField: MTLTexture?
+    private var areaFieldSource: ZuriServiceArea?
+    private var areaFieldBox: SIMD4<Float> = .zero
     private var biome: MTLTexture?
     private var detail: MTLTexture?
     /// Night light over the Dar window (`tools/zuri-globe/make_glow.py`): multi-scale blur of the real
@@ -754,6 +761,50 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
         patchIndexCount = orders[0].count
     }
 
+    /// Bakes the service area outline into a 256² signed distance field (km, negative inside) over its
+    /// bounding box plus a margin, so the shader draws a crisp outline with one texture read.
+    static func makeAreaField(device: MTLDevice, area: ZuriServiceArea) -> (texture: MTLTexture, box: SIMD4<Float>)? {
+        let ring = area.polygon
+        guard ring.count >= 3 else { return nil }
+        var south = ring[0].x, north = ring[0].x, west = ring[0].y, east = ring[0].y
+        for p in ring { south = min(south, p.x); north = max(north, p.x); west = min(west, p.y); east = max(east, p.y) }
+        let pad = max(north - south, east - west) * 0.15 + 0.02
+        south -= pad; north += pad; west -= pad; east += pad
+        let size = 256
+        let kmLat = 111.32, kmLon = 111.32 * cos((south + north) * 0.5 * .pi / 180)
+        let pts = ring.map { SIMD2((($0.y - west) * kmLon), (($0.x - south) * kmLat)) }
+        let widthKm = (east - west) * kmLon, heightKm = (north - south) * kmLat
+        var values = [Float16](repeating: 0, count: size * size)
+        for row in 0..<size {
+            // Row 0 is the north edge (texture v grows southwards).
+            let y = (1 - (Double(row) + 0.5) / Double(size)) * heightKm
+            for column in 0..<size {
+                let x = (Double(column) + 0.5) / Double(size) * widthKm
+                var best = Double.greatestFiniteMagnitude
+                var inside = false
+                var j = pts.count - 1
+                for i in 0..<pts.count {
+                    let a = pts[i], b = pts[j]
+                    let e = b - a, w = SIMD2(x, y) - a
+                    let t = max(0, min(1, (w.x * e.x + w.y * e.y) / max(e.x * e.x + e.y * e.y, 1e-12)))
+                    let d = w - e * t
+                    best = min(best, d.x * d.x + d.y * d.y)
+                    if (a.y > y) != (b.y > y), x < e.x * (y - a.y) / e.y + a.x { inside.toggle() }
+                    j = i
+                }
+                let km = best.squareRoot()
+                values[row * size + column] = Float16(inside ? -km : km)
+            }
+        }
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Float, width: size, height: size, mipmapped: false)
+        d.usage = .shaderRead
+        guard let texture = device.makeTexture(descriptor: d) else { return nil }
+        values.withUnsafeBytes {
+            texture.replace(region: MTLRegionMake2D(0, 0, size, size), mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: size * 2)
+        }
+        return (texture, SIMD4(Float(south), Float(west), Float(north), Float(east)))
+    }
+
     private static func blackTexture(device: MTLDevice) -> MTLTexture? {
         let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: 1, height: 1, mipmapped: false)
         guard let t = device.makeTexture(descriptor: d) else { return nil }
@@ -846,7 +897,14 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
         else if globeZoom < 4.7 { eased = 1 - (globeZoom - 4.2) * 2 }
         let coarsest: Double = cells == 32 ? 2 : cells == 64 ? 1 : 0
         let mip = Float(Swift.max(eased, coarsest))
-        u.serviceArea = SIMD4(Float(area.latitude), Float(area.longitude), Float(area.radiusKm), mip)
+        if areaFieldSource != area {
+            areaFieldSource = area
+            if let built = Self.makeAreaField(device: encoder.device, area: area) {
+                areaField = built.texture; areaFieldBox = built.box
+            } else { areaField = nil }
+        }
+        u.serviceArea = SIMD4(Float(area.latitude), Float(area.longitude), areaField != nil ? 1 : 0, mip)
+        u.areaBox = areaFieldBox
 
         let diagnostics = ZuriDiagnostics.shared.skipped
         encoder.pushDebugGroup("Zuri sky and globe")
@@ -870,6 +928,7 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
         encoder.setFragmentTexture(detail ?? land, index: 4)
         encoder.setFragmentTexture(darGlow, index: 5)
         encoder.setFragmentTexture(dem, index: 6)
+        encoder.setFragmentTexture(areaField ?? land, index: 7)
         var look = style
         if !hasDEM { look.dem.w = 0 }
         encoder.setFragmentBytes(&look, length: MemoryLayout<ZuriStyle>.stride, index: 2)
