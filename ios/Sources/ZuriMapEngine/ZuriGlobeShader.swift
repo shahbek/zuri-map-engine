@@ -25,6 +25,7 @@ nonisolated extension ZuriGlobeRenderer {
         float4 h2;
         float4 h3;
         float4 serviceArea;
+        float4 areaBox;
     };
 
     \(ZuriLightingMood.msl)
@@ -598,7 +599,8 @@ nonisolated extension ZuriGlobeRenderer {
                                       texture2d<float> land [[texture(0)]], texture2d<float> tanzania [[texture(1)]],
                                       texture2d<float> darCoast [[texture(2)]], texture2d<float> biome [[texture(3)]],
                                       texture2d<float> detail [[texture(4)]], texture2d<float> darGlow [[texture(5)]],
-                                      texture2d<float> dem [[texture(6)]], constant ZuriStyle &style [[buffer(2)]],
+                                      texture2d<float> dem [[texture(6)]], texture2d<float> areaField [[texture(7)]],
+                                      constant ZuriStyle &style [[buffer(2)]],
                                       sampler s [[sampler(0)]]) {
         // Facing and distance come from the interpolated position (exact). Interpolated per vertex across
         // the grid's 160 km cells they were wrong up close: the ground under the camera read as far away
@@ -672,20 +674,22 @@ nonisolated extension ZuriGlobeRenderer {
         outline *= coastKeep;
         outlineHalo *= coastKeep;
 
-        // The service area (Dar es Salaam): a crisp ring at its radius with a faint inner tint, shown
-        // from the regional view down to the city and gone once the streets take over.
-        float areaKm;
-        {
-            float dLatA = (lat - u.serviceArea.x) * 111.32;
-            float dLonA = (lon - u.serviceArea.y) * 111.32 * cos(u.serviceArea.x * PI_F / 180.0);
-            areaKm = length(float2(dLatA, dLonA));
+        // The service area: the launch zone's real outline (a signed distance field in km, negative
+        // inside) with a faint inner tint, shown from the regional view down to the city and gone once
+        // the streets take over. Over water the line and tint stay off, so the coast closes the zone.
+        float areaKm = 1000.0;
+        float4 ab = u.areaBox;
+        if (u.serviceArea.z > 0.5 && lat > ab.x && lat < ab.z && lon > ab.y && lon < ab.w) {
+            float2 auv = float2((lon - ab.y) / (ab.w - ab.y), (ab.z - lat) / (ab.z - ab.x));
+            areaKm = areaField.sample(s, auv).r;
         }
-        float areaFade = smoothstep(5.8, 7.0, zoom) * (1.0 - smoothstep(12.0, 13.2, zoom)) * (u.serviceArea.z > 0.0 ? 1.0 : 0.0);
+        float areaOnLand = smoothstep(0.0, 2.0 * shorePx, shoreM);
+        float areaFade = smoothstep(5.8, 7.0, zoom) * (1.0 - smoothstep(12.0, 13.2, zoom)) * (u.serviceArea.z > 0.5 ? 1.0 : 0.0);
         float areaW = max(fwidth(areaKm), 1e-4);
-        float areaD = abs(areaKm - u.serviceArea.z) / areaW;
-        float areaRing = (1.0 - smoothstep(1.0, 2.2, areaD)) * areaFade;
-        float areaHalo = (1.0 - smoothstep(1.6, 6.0, areaD)) * areaFade;
-        float areaTint = (1.0 - smoothstep(u.serviceArea.z - areaW, u.serviceArea.z + areaW, areaKm)) * areaFade;
+        float areaD = abs(areaKm) / areaW;
+        float areaRing = (1.0 - smoothstep(1.0, 2.2, areaD)) * areaFade * areaOnLand;
+        float areaHalo = (1.0 - smoothstep(1.6, 6.0, areaD)) * areaFade * areaOnLand;
+        float areaTint = (1.0 - smoothstep(-areaW, areaW, areaKm)) * areaFade * areaOnLand;
 
         // Surface frame (east, north) for tilting the normal by procedural relief.
         float lat0 = u.camera.x * PI_F / 180.0;
