@@ -262,10 +262,11 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
         print("[ZuriEngine] globe ready: \(indexCount / 3) triangles, \(puffCount) clouds, \(treeCount) trees, textures in \(String(format: "%.3f", CACurrentMediaTime() - started))s")
     }
 
-    /// A latitude/longitude grid (0.5° x 0.5°, poles at ±89.5°) carrying each vertex's Mercator position;
-    /// fine enough for the exaggerated mountains and deserts to rise out of it.
+    /// A latitude/longitude grid (about 0.35° x 0.35°, poles at ±89.5°) carrying each vertex's Mercator
+    /// position. The vertex shader pushes every land vertex out by the world height, so this grid is
+    /// the globe's real terrain; its 1024 x 512 cells are `GLOBE_CELL` in the shader (keep them equal).
     private func buildMesh(device: MTLDevice) {
-        let columns = 720, rows = 360
+        let columns = 1024, rows = 512
         var vertices: [SIMD2<Float>] = []
         vertices.reserveCapacity((columns + 1) * (rows + 1))
         for row in 0...rows {
