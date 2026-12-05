@@ -101,6 +101,14 @@ public nonisolated enum ZuriAreaCache {
     public static func load(_ tile: DioramaTileID, recipeBytes: Int) -> DioramaBakedTile? {
         guard let url = existing(tile, recipeBytes: recipeBytes),
               let packed = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+        guard let baked = decode(packed: packed, expectedTile: tile) else { return nil }
+        // Touch it for the least-recently-used trim.
+        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+        return baked
+    }
+
+    /// Decodes a packed `"Z4AC"` (LZ4) or legacy LZFSE `"ZAC1"` tile payload directly into a `DioramaBakedTile`.
+    public static func decode(packed: Data, expectedTile tile: DioramaTileID) -> DioramaBakedTile? {
         let raw: Data
         if packed.count > 4 && packed.prefix(4).elementsEqual(lz4Magic) {
             guard let decompressed = try? (packed.dropFirst(4) as NSData).decompressed(using: .lz4) as Data else { return nil }
@@ -109,8 +117,6 @@ public nonisolated enum ZuriAreaCache {
             guard let decompressed = try? (packed as NSData).decompressed(using: .lzfse) as Data else { return nil }
             raw = decompressed
         }
-        // Touch it for the least-recently-used trim.
-        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
         var r = DioramaByteReader(raw)
         guard r.tag() == "ZAC1", r.u32() == formatVersion else { return nil }
         let x = Int(r.i32()), y = Int(r.i32())

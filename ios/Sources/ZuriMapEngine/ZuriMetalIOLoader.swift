@@ -165,3 +165,90 @@ public nonisolated enum ZuriGpuTileCache {
         }
     }
 }
+
+/// Streams pre-baked GPU tile payloads (`dar-gpu-tiles`) directly into `DioramaBakedTile` with
+/// local `ZuriGpuTileCache` persistence, skipping CPU recipe expansion when a pre-baked tile exists.
+public nonisolated final class ZuriGpuTileStream: @unchecked Sendable {
+    public static let shared = ZuriGpuTileStream()
+
+    private let lock = NSLock()
+    private var catalogByTileKey: [String: ZuriMapDataFile]?
+    private var lastCatalogAttempt: Date?
+    private var inFlightCatalog: Task<[String: ZuriMapDataFile], Never>?
+    private let retryCooldown: TimeInterval = 300
+
+    private init() {}
+
+    /// Attempts to load a pre-baked tile from `ZuriGpuTileCache` or `dar-gpu-tiles`.
+    /// Returns `nil` if no pre-baked tile is available (caller falls back to `.zrt` recipe expansion).
+    public func load(_ tile: DioramaTileID) async -> DioramaBakedTile? {
+        guard !Task.isCancelled else { return nil }
+        let cacheKey = "\(tile.key)-v\(ZuriAreaCache.formatVersion)"
+
+        if let localURL = ZuriGpuTileCache.existingURL(for: cacheKey),
+           let packed = try? Data(contentsOf: localURL, options: .mappedIfSafe),
+           let baked = ZuriAreaCache.decode(packed: packed, expectedTile: tile) {
+            return baked
+        }
+
+        let catalog = await resolveCatalog()
+        guard !Task.isCancelled, let entry = catalog[tile.key] else { return nil }
+
+        guard let packed = try? await ZuriMapDataClient.shared.fetchFile(
+            entry,
+            region: ZuriMapDataClient.PackRegion.darGpuTiles
+        ), !Task.isCancelled else {
+            return nil
+        }
+
+        guard let baked = ZuriAreaCache.decode(packed: packed, expectedTile: tile) else {
+            return nil
+        }
+        ZuriGpuTileCache.store(packed, key: cacheKey)
+        return baked
+    }
+
+    private func resolveCatalog() async -> [String: ZuriMapDataFile] {
+        let task: Task<[String: ZuriMapDataFile], Never> = lock.withLock {
+            if let existing = catalogByTileKey {
+                return Task { existing }
+            }
+            if let last = lastCatalogAttempt, Date().timeIntervalSince(last) < retryCooldown {
+                return Task { [:] }
+            }
+            if let running = inFlightCatalog {
+                return running
+            }
+            let created = Task<[String: ZuriMapDataFile], Never> {
+                do {
+                    let cat = try await ZuriMapDataClient.shared.catalog(region: ZuriMapDataClient.PackRegion.darGpuTiles)
+                    var map: [String: ZuriMapDataFile] = [:]
+                    map.reserveCapacity(cat.files.count)
+                    for file in cat.files {
+                        let name = file.f
+                        if name.hasSuffix(".zgpub") {
+                            map[String(name.dropLast(6))] = file
+                        } else if name.hasSuffix(".zac") {
+                            map[String(name.dropLast(4))] = file
+                        }
+                    }
+                    self.lock.withLock {
+                        self.catalogByTileKey = map
+                        self.lastCatalogAttempt = Date()
+                        self.inFlightCatalog = nil
+                    }
+                    return map
+                } catch {
+                    self.lock.withLock {
+                        self.lastCatalogAttempt = Date()
+                        self.inFlightCatalog = nil
+                    }
+                    return [:]
+                }
+            }
+            inFlightCatalog = created
+            return created
+        }
+        return await task.value
+    }
+}

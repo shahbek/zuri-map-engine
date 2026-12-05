@@ -122,7 +122,13 @@ import simd
         }
         guard let activePipeline = keepHistory ? pipeline : pipelineSingle else { return }
         if keepHistory && history.count != 2 { return }
-        if let blit = commandBuffer.makeBlitCommandEncoder() {
+        let plain = plainWhite && !night
+        let needsMips = !plain && (
+            quality.tiltShift > 0
+            || quality.bloom > 0
+            || (inputs != nil && (quality.depthOfField || quality.waterReflections || (night && quality.wetStreets)))
+        )
+        if needsMips, let blit = commandBuffer.makeBlitCommandEncoder() {
             blit.label = "Zuri post mips"
             blit.generateMipmaps(for: scene)
             blit.endEncoding()
@@ -147,7 +153,6 @@ import simd
         // from a clean frame once the camera is still.
         if moving || !keepHistory { historyValid = false }
         var u = Uniforms()
-        let plain = plainWhite && !night
         // Tilt-shift: only at city zooms, fading in from 13 and out past 17.5; disabled in Plain white mode.
         let city = smooth(12.0, 13.5, zoom) * (1 - smooth(18.5, 19.5, zoom))
         let hasInputs = !plain && inputs != nil
