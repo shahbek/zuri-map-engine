@@ -48,9 +48,25 @@ public struct ZuriCamera: Equatable, Sendable {
     public static let orthographicZoom: Double = 13.5
     public static let minimumZoom: Double = 1.2
     public static let maximumZoom: Double = 21.5
+    /// Zoom cap outside the active service area so users cannot dive into empty world ground.
+    public static let outsideServiceAreaMaximumZoom: Double = 6.8
+    /// When on, zooming outside the active service area smoothly caps at `outsideServiceAreaMaximumZoom`.
+    /// Developer tools (such as the Paris test flight) may disable this temporarily.
+    nonisolated(unsafe) public static var enforcesServiceAreaZoomCap = true
     /// Globe fully round below this zoom, fully flat above `flatZoom`.
     public static let globeZoom: Double = 4.5
     public static let flatZoom: Double = 6
+
+    /// Maximum allowed zoom at a coordinate: full city detail inside/near the service area, tapering
+    /// smoothly down to `outsideServiceAreaMaximumZoom` far outside it.
+    public static func maximumZoom(latitude: Double, longitude: Double) -> Double {
+        guard enforcesServiceAreaZoomCap else { return maximumZoom }
+        let km = ZuriMapEngineHooks.serviceArea.distanceKm(latitude: latitude, longitude: longitude)
+        if km <= 12 { return maximumZoom }
+        let t = min(max((km - 12) / 72, 0), 1)
+        let s = t * t * (3 - 2 * t)
+        return maximumZoom + (outsideServiceAreaMaximumZoom - maximumZoom) * s
+    }
 
     public var centre: CLLocationCoordinate2D { CLLocationCoordinate2D(latitude: latitude, longitude: longitude) }
 
@@ -77,9 +93,10 @@ public struct ZuriCamera: Equatable, Sendable {
     }
 
     public mutating func clamp() {
-        zoom = min(max(zoom, Self.minimumZoom), Self.maximumZoom)
-        latitude = min(max(latitude, -80), 80)
+        latitude = min(max(latitude, -85), 85)
         longitude = (longitude + 540).truncatingRemainder(dividingBy: 360) - 180
+        let maxZ = Self.maximumZoom(latitude: latitude, longitude: longitude)
+        zoom = min(max(zoom, Self.minimumZoom), maxZ)
         bearing = (bearing + 360).truncatingRemainder(dividingBy: 360)
         eyeScale = min(max(eyeScale, 0.05), 1)
         lens = min(max(lens, 0), 70)

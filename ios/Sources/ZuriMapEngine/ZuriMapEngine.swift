@@ -73,6 +73,33 @@ public nonisolated struct ZuriServiceArea: Sendable, Equatable {
         }
         return inside
     }
+
+    /// Approximate distance in kilometres from a coordinate to the zone (0 when inside).
+    public func distanceKm(latitude lat: Double, longitude lon: Double) -> Double {
+        if contains(latitude: lat, longitude: lon) { return 0 }
+        let ring = polygon
+        guard ring.count >= 3 else {
+            let dLat = (lat - latitude) * 111.32
+            let dLon = (lon - longitude) * 111.32 * cos(latitude * .pi / 180)
+            return max(0, hypot(dLat, dLon) - radiusKm)
+        }
+        let cosLat = cos(latitude * .pi / 180)
+        let px = lon * 111.32 * cosLat, py = lat * 111.32
+        var bestSq = Double.greatestFiniteMagnitude
+        var j = ring.count - 1
+        for i in 0..<ring.count {
+            let a = SIMD2(ring[i].y * 111.32 * cosLat, ring[i].x * 111.32)
+            let b = SIMD2(ring[j].y * 111.32 * cosLat, ring[j].x * 111.32)
+            let e = b - a
+            let w = SIMD2(px, py) - a
+            let denom = max(e.x * e.x + e.y * e.y, 1e-12)
+            let t = min(max((w.x * e.x + w.y * e.y) / denom, 0), 1)
+            let d = w - e * t
+            bestSq = min(bestSq, d.x * d.x + d.y * d.y)
+            j = i
+        }
+        return bestSq.squareRoot()
+    }
 }
 
 /// Host-app integration hooks so the engine stays decoupled from city-specific

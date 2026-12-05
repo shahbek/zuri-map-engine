@@ -432,9 +432,10 @@ nonisolated extension ZuriGlobeRenderer {
         uint column = (chunk & 31u) * cells + vid % (cells + 1u);
         uint row = ((chunk >> 5) & 15u) * cells + vid / (cells + 1u);
         float across = 32.0 * float(cells), down = 16.0 * float(cells);
-        float latDeg = 89.5 - 179.0 * float(row) / down;
+        float latDeg = 90.0 - 180.0 * float(row) / down;
         float lat = latDeg * PI_F / 180.0;
-        float2 m = float2(float(column) / across, 0.5 - log(tan(PI_F / 4.0 + lat / 2.0)) / (2.0 * PI_F));
+        float latMerc = clamp(latDeg, -85.05112878, 85.05112878) * PI_F / 180.0;
+        float2 m = float2(float(column) / across, 0.5 - log(tan(PI_F / 4.0 + latMerc / 2.0)) / (2.0 * PI_F));
         float lon = (m.x * 360.0 - 180.0) * PI_F / 180.0;
         float lat0 = u.camera.x * PI_F / 180.0, lon0 = u.camera.y * PI_F / 180.0;
         float dl = lon - lon0;
@@ -463,7 +464,7 @@ nonisolated extension ZuriGlobeRenderer {
             if (h0 + hWide > 0.0) {
                 float fade = globeDarFade(wuv, u);
                 // The true normal of the lifted surface: heights one cell east, west, north and south.
-                float2 cell = float2(1.0 / across, (179.0 / 180.0) / down);
+                float2 cell = float2(1.0 / across, 1.0 / down);
                 float hE = heights.sample(ls, wuv + float2(cell.x, 0.0), level(mip)).r;
                 float hW = heights.sample(ls, wuv - float2(cell.x, 0.0), level(mip)).r;
                 float hN = heights.sample(ls, wuv - float2(0.0, cell.y), level(mip)).r;
@@ -537,6 +538,14 @@ nonisolated extension ZuriGlobeRenderer {
         float t = u.camera.z;
         float3 n = normalize(mix(s, float3(0.0, 0.0, 1.0), t));
         float h = zuriGroundMetres(g.zw, u.ground, u.terrain, u.relief.xy, zhm, dem);
+        // Taper the patch height smoothly to zero across its outer 4% border so it sits flush with
+        // the surrounding flat globe plane with no rectangular step or edge crack.
+        float lonDeg = m.x * 360.0 - 180.0;
+        float latDeg = lat * 180.0 / PI_F;
+        float2 patchUV = float2((lonDeg - u.dar.y) / max(u.dar.w - u.dar.y, 1e-4),
+                                (u.dar.z - latDeg) / max(u.dar.z - u.dar.x, 1e-4));
+        float edgeFade = smoothstep(0.0, 0.04, min(min(patchUV.x, 1.0 - patchUV.x), min(patchUV.y, 1.0 - patchUV.y)));
+        h *= edgeFade;
         float3 p = mix(sphere, plane, t) + n * h;
         GlobeOut o;
         o.position = u.viewProjection * float4(p, 1.0);
@@ -590,11 +599,6 @@ nonisolated extension ZuriGlobeRenderer {
         return mix(base, sampleCubic4(tex, s, uv), w);
     }
 
-    float zgPatchField(float2 q) {
-        float2 w = float2(zwNoise(q * 0.5 + 3.1), zwNoise(q * 0.5 + 9.7));
-        return zwNoise(q + w * 0.9) * 0.65 + zwNoise(q * 2.3 + 17.0) * 0.35;
-    }
-
     fragment float4 zuriGlobeFragment(GlobeOut in [[stage_in]], constant GlobeUniforms &u [[buffer(0)]],
                                       texture2d<float> land [[texture(0)]], texture2d<float> tanzania [[texture(1)]],
                                       texture2d<float> darCoast [[texture(2)]], texture2d<float> biome [[texture(3)]],
@@ -615,8 +619,12 @@ nonisolated extension ZuriGlobeRenderer {
         float zoom = u.camera.w;
         float lon = in.mercator.x * 360.0 - 180.0;
         float lat = atan(sinh(PI_F * (1.0 - 2.0 * in.mercator.y))) * 180.0 / PI_F;
-        // While the raised Dar patch is drawn, the coarse grid leaves its window to it.
-        if (in.patch < 0.5 && u.relief.z > 0.5 && lat > u.dar.x && lat < u.dar.z && lon > u.dar.y && lon < u.dar.w) discard_fragment();
+        // While the raised Dar patch is drawn, the coarse grid leaves its slightly inset interior to it
+        // so the tapered patch perimeter overlaps cleanly with zero hairline seam.
+        float patchInset = 0.002;
+        if (in.patch < 0.5 && u.relief.z > 0.5
+            && lat > u.dar.x + patchInset && lat < u.dar.z - patchInset
+            && lon > u.dar.y + patchInset && lon < u.dar.w - patchInset) discard_fragment();
         float2 world = float2((lon + 180.0) / 360.0, (90.0 - lat) / 180.0);
         // World position in metres of the Dar city frame, exact near the camera (the vertex's Mercator
         // offset from the centre plus the centre's offset from Dar, both small numbers). Every
@@ -690,6 +698,7 @@ nonisolated extension ZuriGlobeRenderer {
         float areaRing = (1.0 - smoothstep(1.0, 2.2, areaD)) * areaFade * areaOnLand;
         float areaHalo = (1.0 - smoothstep(1.6, 6.0, areaD)) * areaFade * areaOnLand;
         float areaTint = (1.0 - smoothstep(-areaW, areaW, areaKm)) * areaFade * areaOnLand;
+        float areaOutside = smoothstep(0.0, max(areaW * 2.0, 1.5), areaKm) * areaFade * areaOnLand;
 
         // Surface frame (east, north) for tilting the normal by procedural relief.
         float lat0 = u.camera.x * PI_F / 180.0;
@@ -760,41 +769,12 @@ nonisolated extension ZuriGlobeRenderer {
         }
         float2 tilt = float2(0.0);
 
-        // Close to Dar the land settles into the city's dusty ground so the 3D tiles sit in it seamlessly.
-        // Wherever no mapped city covers it, the ground carries clay patches of scrub and drier flats at
-        // two scales (2.6 km and 330 m), each shown only while its patches are a comfortable size on
-        // screen, anti-aliased, and raised slightly so their rims catch the key light like the buildings.
-        // Where Dar is built up (its footprint glow) the patches stay away, so the city reads as one calm
-        // ground instead of a patchwork.
-        float builtUp = smoothstep(0.10, 0.40, darLight);
-        float patches = smoothstep(7.5, 9.5, zoom) * (1.0 - builtUp);
-        float scrub = 0.0, flats = 0.0;
-        float2 rim = float2(0.0);
-        if (patches > 0.0) {
-            const float patchScales[2] = { 2600.0, 330.0 };
-            for (int k = 0; k < 2; k++) {
-                float S = patchScales[k];
-                float px = S / mpp;
-                float vis = smoothstep(5.0, 16.0, px) * (1.0 - smoothstep(3000.0, 9000.0, px)) * patches;
-                if (vis <= 0.0) continue;
-                float2 q = P / S + float2(float(k) * 31.0, 0.0);
-                float f = zgPatchField(q);
-                float fx = zgPatchField(q + float2(0.04, 0.0));
-                float fy = zgPatchField(q + float2(0.0, 0.04));
-                float aa = 1.2 / px;
-                scrub = max(scrub, smoothstep(0.62 - aa, 0.62 + aa, f) * vis);
-                flats = max(flats, smoothstep(0.32 + aa, 0.32 - aa, f) * vis);
-                float m0 = smoothstep(0.55, 0.69, f);
-                rim += float2(smoothstep(0.55, 0.69, fx) - m0, smoothstep(0.55, 0.69, fy) - m0) * 1.2 * vis;
-            }
-        }
-        float3 ground = mix(CITY_GROUND, float3(0.66, 0.71, 0.45), forest * 0.35 * (1.0 - smoothstep(7.5, 9.5, zoom)));
-        ground = mix(ground, float3(0.663, 0.714, 0.416), scrub);   // scrub #A9B66A
-        ground = mix(ground, float3(0.875, 0.820, 0.690), flats);   // dry flat #DFD1B0
-        // Plain-white style: built and dry ground white, scrub and forest keep their green.
-        if (u.relief.w > 0.5) ground = mix(float3(0.80), ground, saturate(scrub + forest * 0.35 * (1.0 - smoothstep(7.5, 9.5, zoom))));
+        // Close to Dar the land settles smoothly into the city's calm ground so the 3D tiles sit in
+        // it seamlessly without synthetic camo patches or fake embossed rims.
+        float3 ground = mix(CITY_GROUND, float3(0.66, 0.71, 0.45), forest * 0.30 * (1.0 - smoothstep(7.5, 9.5, zoom)));
+        // Plain-white style: built and dry ground white, forest keeps its green.
+        if (u.relief.w > 0.5) ground = mix(float3(0.80), ground, saturate(forest * 0.30 * (1.0 - smoothstep(7.5, 9.5, zoom))));
         albedo = mix(albedo, ground, cityBlend);
-        tilt += rim * cityBlend;
 
         // Fenn relief from the Dar elevation model: hue-shifted hill light, valley occlusion, ridge
         // light, terracotta on steep ground and scrub green up high (none of it where the city is
@@ -939,8 +919,11 @@ nonisolated extension ZuriGlobeRenderer {
         colour = mix(colour, colour * 1.06 + 0.015, tzInside * countryFade * 0.6);
         colour = mix(colour, inkC, outlineHalo * countryFade * (night ? 0.35 : 0.22));
         colour = mix(colour, goldC, outline * countryFade * 0.95);
-        // The service area ring over land and sea alike.
-        colour = mix(colour, colour * 1.05 + float3(0.020, 0.016, 0.008), areaTint * 0.5);
+        // The service area ring on land, with subtle exterior softening so Dar stands out cleanly.
+        float outsideLuma = dot(colour, float3(0.299, 0.587, 0.114));
+        float3 outsideSoft = mix(colour, float3(outsideLuma) * (night ? 0.84 : 0.96), 0.38);
+        colour = mix(colour, outsideSoft, areaOutside * 0.65);
+        colour = mix(colour, colour * 1.04 + float3(0.016, 0.013, 0.006), areaTint * 0.45);
         colour = mix(colour, inkC, areaHalo * (night ? 0.30 : 0.18));
         colour = mix(colour, goldC, areaRing * 0.95);
 
@@ -1222,112 +1205,6 @@ nonisolated extension ZuriGlobeRenderer {
     fragment float4 zuriShadowResolveFragment(SkyOut in [[stage_in]], constant GlobeUniforms &u [[buffer(0)]]) {
         bool night = u.mercator.w > 0.5;
         return float4(night ? float3(0.01, 0.015, 0.04) : float3(0.03, 0.05, 0.11), 1.0);
-    }
-
-    // Guide labels: extruded 3D lettering with an arrow down to its place, always upright on screen.
-    struct LabelInstance {
-        float4 anchor;    // latitude, longitude (degrees), 0, size (metres)
-        float4 colour;    // arrow rgb, alpha
-        float4 axis;      // screen up in local space, kind
-    };
-    struct LabelVertex { float4 position; float4 normal; };
-    struct LabelOut {
-        float4 position [[position]];
-        float3 normal;
-        float3 local;
-        float3 colour;
-        float2 disc;
-        float code;
-        float alpha;
-        float visible;
-    };
-
-    vertex LabelOut zuriLabelVertex(uint vid [[vertex_id]], uint iid [[instance_id]],
-                                    const device LabelVertex *mesh [[buffer(0)]], constant GlobeUniforms &u [[buffer(1)]],
-                                    constant LabelInstance *labels [[buffer(2)]],
-                                    texture2d<float> land [[texture(0)]], texture2d<float> heights [[texture(1)]],
-                                    sampler ls [[sampler(0)]]) {
-        LabelInstance g = labels[iid];
-        float t = u.camera.z;
-        float lat = g.anchor.x * PI_F / 180.0, lon = g.anchor.y * PI_F / 180.0;
-        float3 up = float3(cos(lat) * cos(lon), cos(lat) * sin(lon), sin(lat));
-        float3 east = float3(-sin(lon), cos(lon), 0.0);
-        float3x3 toLocal = float3x3(u.earthToLocal[0].xyz, u.earthToLocal[1].xyz, u.earthToLocal[2].xyz);
-        // The ground frame eases from the sphere to the flat map exactly like the ground does.
-        float3 lu = normalize(mix(toLocal * up, float3(0.0, 0.0, 1.0), t));
-        float3 le = normalize(mix(toLocal * east, float3(1.0, 0.0, 0.0), t));
-        float3 ln = normalize(cross(lu, le));
-        float mx = (g.anchor.y + 180.0) / 360.0;
-        float my = 0.5 - log(tan(PI_F / 4.0 + lat / 2.0)) / (2.0 * PI_F);
-        float dx = (mx - u.mercator.x) - u.mercatorLow.x;
-        dx -= round(dx);
-        float dy = (my - u.mercator.y) - u.mercatorLow.y;
-        float3 plane = float3(dx * u.mercator.z, -dy * u.mercator.z, 0.0);
-        float3 sphere = (toLocal * up) * R - float3(0.0, 0.0, R);
-        float lift = globeLift(globeWorldUV(g.anchor.x, g.anchor.y), u, heights, ls);
-        float3 base = mix(sphere, plane, t) + lu * lift;
-        LabelVertex mv = mesh[vid];
-        float3 v = mv.position.xyz, n = mv.normal.xyz;
-        float code = mv.position.w;
-        float size = g.anchor.w;
-        float3 local;
-        float3 normal;
-        float2 disc = float2(0.0);
-        if (code < -0.5) {
-            disc = v.xy;
-            local = base + (le * v.x + ln * v.y) * size * 0.6 + lu * size * 0.01;
-            normal = lu;
-        } else {
-            // Billboarded around the screen's up axis, turned a little so the extrusion shows.
-            float3 upB = normalize(g.axis.xyz);
-            float3 toCam = normalize(u.eye.xyz - base);
-            float3 rightB = cross(upB, toCam);
-            rightB = length(rightB) > 1e-4 ? normalize(rightB) : le;
-            float3 fwd = cross(rightB, upB);
-            float c = cos(0.3), s = sin(0.3);
-            float2 r = float2(v.x * c - v.y * s, v.x * s + v.y * c);
-            float2 rn = float2(n.x * c - n.y * s, n.x * s + n.y * c);
-            local = base + (rightB * r.x - fwd * r.y + upB * v.z) * size;
-            normal = normalize(rightB * rn.x - fwd * rn.y + upB * n.z);
-        }
-        LabelOut o;
-        o.position = u.viewProjection * float4(local, 1.0);
-        o.normal = normal;
-        o.local = local;
-        o.colour = g.colour.rgb;
-        o.alpha = g.colour.a;
-        o.code = code;
-        o.disc = disc;
-        float3 toEye = u.eye.xyz - float3(0.0, 0.0, -R);
-        float horizon = dot(toLocal * up, normalize(toEye)) - R / length(toEye) + (lift + size * 2.0) / R;
-        o.visible = mix(horizon, 1.0, step(0.5, t));
-        return o;
-    }
-
-    // Cream faces (#F4EFE7) on champagne-gold sides (#C5AA76, pressed #AD905A), a highlight (#EAD8AE)
-    // on the edges, a soft ink shadow disc under the arrow; a little self-lit at night.
-    fragment float4 zuriLabelFragment(LabelOut in [[stage_in]], constant GlobeUniforms &u [[buffer(0)]]) {
-        if (in.visible < 0.0 || in.alpha <= 0.002) discard_fragment();
-        bool night = u.mercator.w > 0.5;
-        if (in.code < -0.5) {
-            float r = length(in.disc);
-            float a = (1.0 - smoothstep(0.15, 1.0, r)) * 0.30 * in.alpha;
-            return float4(float3(0.133), a);
-        }
-        float3 N = normalize(in.normal);
-        float3 L = normalize(u.light.xyz);
-        float3 V = normalize(u.eye.xyz - in.local);
-        float lam = saturate(dot(N, L) * 0.5 + 0.6);
-        float3 cream = float3(0.957, 0.937, 0.906);
-        float3 gold = float3(0.773, 0.667, 0.463);
-        float3 pressed = float3(0.678, 0.565, 0.353);
-        float3 highlight = float3(0.918, 0.847, 0.682);
-        float3 albedo = in.code > 0.9 ? cream : (in.code > 0.5 ? mix(pressed, gold, lam) : in.colour);
-        float3 colour = albedo * (0.66 + 0.40 * lam);
-        float rim = pow(1.0 - saturate(abs(dot(N, V))), 3.0);
-        colour += highlight * rim * 0.22;
-        if (night) colour = colour * 0.75 + albedo * 0.30;
-        return float4(colour, in.alpha);
     }
     """
 }
