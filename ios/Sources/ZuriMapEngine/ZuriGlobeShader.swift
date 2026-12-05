@@ -617,17 +617,9 @@ nonisolated extension ZuriGlobeRenderer {
         // turns to stone (cooler up high) and the highest rugged ground carries snow caps.
         dt = sampleSmooth(detail, s, world).rgb;      // r normal east, g city lights, b normal north
         float2 nC = globeNormal(dt.rb);
-        // Fine relief between the texels (about 5 km and 1.7 km), anti-aliased: it fades out before its
-        // cells shrink to a few pixels, so magnified ground reads as terrain, not as blurred texels.
-        {
-            float2 rq = world * float2(8192.0, 4096.0);
-            float3 n1 = zwNoiseD(rq);
-            float3 n2 = zwNoiseD(rq * 3.0 + 11.0);
-            float f1 = 1.0 - smoothstep(0.25, 0.8, length(fwidth(rq)));
-            float f2 = 1.0 - smoothstep(0.25, 0.8, length(fwidth(rq * 3.0)));
-            float reliefAmt = saturate(bm.b * 2.0 + 0.25) * wild;
-            nC -= (n1.yz * 0.10 * f1 + n2.yz * 0.05 * f2) * reliefAmt;
-        }
+        // No procedural micro relief: value-noise gradients lit as a normal read as a quilted grid of
+        // square bumps (phone screenshot 2026-12-05). The ground's relief is the smooth, bicubic world
+        // normal map alone.
         Ng = normalize(float3(nC * gExag, 1.0));
         float steep = 1.0 - Ng.z;
         float rockNoise = zwNoise(gq * 2.0 + 5.0) - 0.5;
@@ -718,10 +710,8 @@ nonisolated extension ZuriGlobeRenderer {
                 float hK = 14.0 * gExag;
                 float base = max(1.0, gTexPx * 1.5);
                 float h0 = bm.b * hK + 0.05 * base;
+                // A steady march (no per-pixel jitter: it showed as grain inside every shadow).
                 float stepT = base * 0.75, d = 0.0, occ = 0.0;
-                float jit = fract(sin(dot(in.position.xy, float2(12.9898, 78.233))) * 43758.5453);
-                d = stepT * (jit - 0.5) * 0.8;
-                stepT *= 1.15;
                 for (int i = 0; i < 10; i++) {
                     d += stepT;
                     float2 o = float2(gdir.x, -gdir.y) * d / gSize;   // v grows southward
@@ -815,8 +805,9 @@ nonisolated extension ZuriGlobeRenderer {
             float2 sq = world * float2(16384.0, 8192.0);
             float3 s1 = zwNoiseD(sq);
             float3 s2 = zwNoiseD(sq * 2.7 + 5.0);
-            float a1 = 1.0 - smoothstep(0.3, 0.9, length(fwidth(sq)));
-            float a2 = 1.0 - smoothstep(0.3, 0.9, length(fwidth(sq * 2.7)));
+            // Faded while a swell cell is still large on screen (over ~8 px), so it never reads as a grid.
+            float a1 = 1.0 - smoothstep(0.06, 0.125, length(fwidth(sq)));
+            float a2 = 1.0 - smoothstep(0.06, 0.125, length(fwidth(sq * 2.7)));
             float2 slope = s1.yz * 0.06 * a1 + s2.yz * 0.03 * a2;
             swellN = a1;
             swellNormal = normalize(N - (east * slope.x + north * slope.y));
