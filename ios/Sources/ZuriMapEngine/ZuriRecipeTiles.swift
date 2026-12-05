@@ -108,7 +108,8 @@ public nonisolated final class ZuriRecipeTiles: @unchecked Sendable {
         let pending: Task<URL?, Never>? = lock.withLock {
             if let task = inFlight[tile] { return task }
             guard ZuriMapEngineHooks.hostedRecipeStreamingEnabled, let file = remote[tile] else { return nil }
-            let task = Task<URL?, Never>(priority: .utility) {
+            // Inherits the caller's priority: the map's own loads come first, the idle warmer last.
+            let task = Task<URL?, Never> {
                 guard let data = try? await ZuriMapDataClient.shared.fetchFile(file, region: region) else { return nil }
                 let dir = ZuriMapDataClient.shared.localDirectory(for: region).appendingPathComponent(file.d, isDirectory: true)
                 let url = dir.appendingPathComponent(file.f)
@@ -348,7 +349,7 @@ public nonisolated final class ZuriRecipeTiles: @unchecked Sendable {
         }
 
         if !parity {
-            let footprints = Self.landmarkFootprints(origin: tile.centre)
+            let footprints = Self.landmarkFootprints(origin: tile.centre, reach: Double(Swift.max(halfX, halfY)) + 200)
             let removed = Self.cullLandmarkShells(indices: &indices, vertices: vertices, groundIndexCount: groundIndexCount,
                                                   groundVertexCount: shellBase, origin: tile.centre, footprints: footprints)
             if removed > 0 {
@@ -557,11 +558,18 @@ public nonisolated final class ZuriRecipeTiles: @unchecked Sendable {
 
     private static var mapOutlines: [ZuriLandmarkOutline] { ZuriMapEngineHooks.landmarkOutlines() }
 
-    private static func landmarkFootprints(origin: CLLocationCoordinate2D) -> [LandmarkMask] {
+    /// Landmark masks in the frame of `origin`. With `reach` (metres from the origin, per axis), only
+    /// the landmarks near the area: every shell triangle and instance was tested against every
+    /// landmark in the city, which made each first build of an area take seconds longer.
+    private static func landmarkFootprints(origin: CLLocationCoordinate2D, reach: Double? = nil) -> [LandmarkMask] {
         let projection = DioramaProjection(origin: origin)
         return mapOutlines.compactMap { site in
             let source = site.ring.map { projection.local(longitude: $0[0], latitude: $0[1]) }
             guard source.count >= 3 else { return nil }
+            if let reach {
+                let box = DioramaRect.bounding(source)
+                if box.maxX < -reach || box.minX > reach || box.maxY < -reach || box.minY > reach { return nil }
+            }
             let clean = DioramaPolygon.clean(source, flags: Array(repeating: false, count: source.count)).points
             guard clean.count >= 3 else { return nil }
             let ccw = DioramaPolygon.counterClockwise(clean)
