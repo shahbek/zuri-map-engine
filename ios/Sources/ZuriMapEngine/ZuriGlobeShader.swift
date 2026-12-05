@@ -103,12 +103,12 @@ nonisolated extension ZuriGlobeRenderer {
 
     float2 globeWorldUV(float latDeg, float lonDeg) { return float2((lonDeg + 180.0) / 360.0, (90.0 - latDeg) / 180.0); }
 
-    // The globe's land is real geometry: every grid vertex is pushed out of the sphere by the world
-    // height (biome B), exaggerated so mountain ranges stand up from orbit, and lit by the true normal
-    // of that surface. Nothing on land is a painted shadow or a tilted normal map.
-    // One mesh cell in world UV (the grid is 1024 x 512, see ZuriGlobeRenderer.buildMesh).
-    constant float2 GLOBE_CELL = float2(1.0 / 1024.0, 1.0 / 512.0);
-    constant float GLOBE_LIFT_REF = 180000.0;   // metres at the top of the world, seen from orbit
+    // The globe's land is real geometry: every mesh vertex is pushed out of the sphere by the world's
+    // real elevation (`globe_height.zr16`, baked by tools/zuri-globe/make_globe_height.py with its
+    // ridges sharpened), hugely exaggerated so every range stands up from orbit, and lit by the true
+    // normal, valley shade and cast shadows of that surface. Nothing on land is painted on.
+    constant float GLOBE_LIFT_REF = 330000.0;   // metres at the top of the world, seen from orbit
+    constant float GLOBE_TEXEL_M = 9784.0;      // one height texel north to south, metres
 
     // Metres of lift for the highest ground at this zoom: full from orbit, lower as the camera comes
     // down (so mountains stay in proportion to the view), gone by zoom 8.5 where the city's own
@@ -117,26 +117,26 @@ nonisolated extension ZuriGlobeRenderer {
         return GLOBE_LIFT_REF * exp2(-max(zoom - 3.0, 0.0) * 0.6) * (1.0 - smoothstep(6.5, 8.5, zoom));
     }
 
-    // The shape of the land, 0..1 (1 = the roof of the world): plains stay low, ranges rise steeply;
-    // zero in the sea, easing up from the shore, and easing down to the Dar patch's own ground.
-    float globeTerrain(float2 world, constant GlobeUniforms &u, texture2d<float> biome, texture2d<float> land, sampler s) {
-        float h = biome.sample(s, world, level(1.0)).b;
-        float shore = smoothstep(0.5, 0.6, land.sample(s, world, level(2.0)).r);
-        float e = h * (0.35 + 0.65 * h) * shore;
-        if (u.relief.z > 0.5) {
-            float lat = 90.0 - world.y * 180.0, lon = world.x * 360.0 - 180.0;
-            float outside = max(max(u.dar.x - lat, lat - u.dar.z), max(u.dar.y - lon, lon - u.dar.w));
-            e *= smoothstep(0.0, 1.2, outside);
-        }
-        return e;
+    // The lift eases down to the Dar patch's own ground while that patch is drawn.
+    float globeDarFade(float2 world, constant GlobeUniforms &u) {
+        if (u.relief.z < 0.5) return 1.0;
+        float lat = 90.0 - world.y * 180.0, lon = world.x * 360.0 - 180.0;
+        float outside = max(max(u.dar.x - lat, lat - u.dar.z), max(u.dar.y - lon, lon - u.dar.w));
+        return smoothstep(0.0, 1.2, outside);
+    }
+
+    // The shape of the land, 0..1 (1 = the roof of the world), exactly 0 in the sea. Read at the
+    // detail the globe mesh is drawn with this frame (`serviceArea.w`), so props stand on its surface.
+    float globeTerrain(float2 world, constant GlobeUniforms &u, texture2d<float> heights, sampler s) {
+        return heights.sample(s, world, level(u.serviceArea.w)).r * globeDarFade(world, u);
     }
 
     // How far the globe's ground stands out of the sphere (metres).
-    // Every globe vertex and every prop standing on it uses this, so trees and labels sit on the ground.
-    float globeLift(float2 world, constant GlobeUniforms &u, texture2d<float> biome, texture2d<float> land, sampler s) {
+    // Every prop standing on the globe uses this, so trees and labels sit on the ground.
+    float globeLift(float2 world, constant GlobeUniforms &u, texture2d<float> heights, sampler s) {
         float k = globeLiftScale(u.camera.w);
         if (k <= 0.0) return 0.0;
-        return globeTerrain(world, u, biome, land, s) * k;
+        return globeTerrain(world, u, heights, s) * k;
     }
 
     struct SkyOut { float4 position [[position]]; float2 ndc; };
@@ -403,17 +403,38 @@ nonisolated extension ZuriGlobeRenderer {
         float2 delta;
         float patch;
         // The real surface's slope at full lift (x toward east, y toward north; the normal leans this
-        // way), and z = how far the vertex stands above its four neighbours (peaks and ridges).
+        // way), and z = how far the ground lies below its surroundings (+ valley, - ridge or peak).
         float3 slope;
+        // x = the land's height (0..1), y = the terrain's own cast shadow (1 in sun, 0 in shadow).
+        float2 shade;
     };
 
-    vertex GlobeOut zuriGlobeVertex(uint vid [[vertex_id]], const device float2 *grid [[buffer(0)]],
+    // After the raised globe: the depth buffer back to empty, so everything drawn later (the Dar
+    // patch, props, the city) meets the globe as a painted backdrop, exactly as before.
+    vertex SkyOut zuriDepthResetVertex(uint vid [[vertex_id]]) {
+        float2 p = float2((vid << 1) & 2, vid & 2) * 2.0 - 1.0;
+        SkyOut o; o.position = float4(p, 1.0, 1.0); o.ndc = p; return o;
+    }
+
+    // The globe is 32 x 16 square chunks of 11.25 degrees, each drawn as an n x n grid made up here from
+    // the vertex number alone (no vertex buffer): `tier.x` = n for this draw, `tier.y` = the height
+    // mip whose texels match its cells. The renderer draws the chunks in view finely and the rest
+    // coarsely (see ZuriGlobeRenderer.selectChunks); shared edges get identical positions.
+    vertex GlobeOut zuriGlobeVertex(uint vid [[vertex_id]], uint iid [[instance_id]],
+                                    const device uint *chunks [[buffer(0)]],
                                     constant GlobeUniforms &u [[buffer(1)]],
-                                    texture2d<float> land [[texture(0)]], texture2d<float> biome [[texture(1)]],
+                                    constant float4 &tier [[buffer(2)]],
+                                    texture2d<float> land [[texture(0)]], texture2d<float> heights [[texture(1)]],
                                     sampler ls [[sampler(0)]]) {
-        float2 m = grid[vid];
+        uint cells = uint(tier.x);
+        uint chunk = chunks[iid];
+        uint column = (chunk & 31u) * cells + vid % (cells + 1u);
+        uint row = ((chunk >> 5) & 15u) * cells + vid / (cells + 1u);
+        float across = 32.0 * float(cells), down = 16.0 * float(cells);
+        float latDeg = 89.5 - 179.0 * float(row) / down;
+        float lat = latDeg * PI_F / 180.0;
+        float2 m = float2(float(column) / across, 0.5 - log(tan(PI_F / 4.0 + lat / 2.0)) / (2.0 * PI_F));
         float lon = (m.x * 360.0 - 180.0) * PI_F / 180.0;
-        float lat = atan(sinh(PI_F * (1.0 - 2.0 * m.y)));
         float lat0 = u.camera.x * PI_F / 180.0, lon0 = u.camera.y * PI_F / 180.0;
         float dl = lon - lon0;
         float3 s = float3(cos(lat) * sin(dl),
@@ -427,23 +448,58 @@ nonisolated extension ZuriGlobeRenderer {
         float3 plane = float3(dx * u.mercator.z, -dy * u.mercator.z, 0.0);
         float t = u.camera.z;
         float3 n = normalize(mix(s, float3(0.0, 0.0, 1.0), t));
-        float2 wuv = globeWorldUV(lat * 180.0 / PI_F, lon * 180.0 / PI_F);
+        float2 wuv = float2(m.x, (90.0 - latDeg) / 180.0);
         float liftK = globeLiftScale(u.camera.w);
         float lift = 0.0;
         float3 slope = float3(0.0);
+        float2 shade = float2(0.0, 1.0);
         if (liftK > 0.0) {
-            // The true normal of the lifted surface: heights one grid cell east, west, north and south.
-            float e0 = globeTerrain(wuv, u, biome, land, ls);
-            float eE = globeTerrain(wuv + float2(GLOBE_CELL.x, 0.0), u, biome, land, ls);
-            float eW = globeTerrain(wuv - float2(GLOBE_CELL.x, 0.0), u, biome, land, ls);
-            float eN = globeTerrain(wuv - float2(0.0, GLOBE_CELL.y), u, biome, land, ls);
-            float eS = globeTerrain(wuv + float2(0.0, GLOBE_CELL.y), u, biome, land, ls);
-            float cellEast = 2.0 * PI_F * R * max(cos(lat), 0.02) * GLOBE_CELL.x;
-            float cellNorth = PI_F * R * GLOBE_CELL.y;
-            slope = float3(-(eE - eW) * GLOBE_LIFT_REF / (2.0 * cellEast),
-                           -(eN - eS) * GLOBE_LIFT_REF / (2.0 * cellNorth),
-                           e0 - (eE + eW + eN + eS) * 0.25);
-            lift = e0 * liftK;
+            float mip = tier.y;
+            float h0 = heights.sample(ls, wuv, level(mip)).r;
+            // The surroundings' mean height (about six cells wide): higher than here in a valley.
+            float hWide = heights.sample(ls, wuv, level(mip + 2.6)).r;
+            // Open sea (nothing here, nothing near): flat, lit, no more reads.
+            if (h0 + hWide > 0.0) {
+                float fade = globeDarFade(wuv, u);
+                // The true normal of the lifted surface: heights one cell east, west, north and south.
+                float2 cell = float2(1.0 / across, (179.0 / 180.0) / down);
+                float hE = heights.sample(ls, wuv + float2(cell.x, 0.0), level(mip)).r;
+                float hW = heights.sample(ls, wuv - float2(cell.x, 0.0), level(mip)).r;
+                float hN = heights.sample(ls, wuv - float2(0.0, cell.y), level(mip)).r;
+                float hS = heights.sample(ls, wuv + float2(0.0, cell.y), level(mip)).r;
+                float eastM = 2.0 * PI_F * R * max(cos(lat), 0.02);   // metres per unit of world u
+                float northM = PI_F * R;                              // metres per unit of world v
+                slope = float3(-(hE - hW) * GLOBE_LIFT_REF / (2.0 * cell.x * eastM),
+                               -(hN - hS) * GLOBE_LIFT_REF / (2.0 * cell.y * northM),
+                               (hWide - h0) * GLOBE_LIFT_REF / 40000.0) * fade;
+                lift = h0 * fade * liftK;
+                shade.x = h0 * fade;
+
+                // The terrain's own cast shadow: eight growing steps toward the light over the lifted
+                // heights (each read at the mip that matches its step, so far ridges cast soft, wide
+                // shadows), the sphere falling away below the ray, with a penumbra that widens with
+                // distance. Reaches as far as the highest peak's shadow can at this light.
+                float3 L = normalize(u.light.xyz);
+                float3 axis = float3(0.0, cos(lat0), sin(lat0));
+                float3 east = cross(axis, n);
+                float el = length(east);
+                east = el > 1e-4 ? east / el : float3(1.0, 0.0, 0.0);
+                float3 north = cross(n, east);
+                float2 Lh = float2(dot(L, east), dot(L, north));
+                float flatLen = max(length(Lh), 1e-3);
+                float tanEl = dot(L, n) / flatLen;
+                float2 stepUV = float2(Lh.x / (flatLen * eastM), -Lh.y / (flatLen * northM));
+                float d = max(1.25 * cell.y * northM, 12000.0);
+                float grow = clamp(pow(1.1 * liftK / max(tanEl, 0.2) / d, 1.0 / 7.0), 1.25, 1.65);
+                float lit = 1.0;
+                for (int i = 0; i < 8; i++) {
+                    float hs = heights.sample(ls, wuv + stepUV * d, level(max(mip, log2(d * 0.35 / GLOBE_TEXEL_M)))).r;
+                    float beamTop = lift + d * tanEl + d * d / (2.0 * R) * (1.0 - t);
+                    lit = min(lit, smoothstep(-0.10 * d, 0.16 * d, beamTop - hs * fade * liftK));
+                    d *= grow;
+                }
+                shade.y = lit;
+            }
         }
         float3 p = mix(sphere, plane, t) + n * lift;
         GlobeOut o;
@@ -454,6 +510,7 @@ nonisolated extension ZuriGlobeRenderer {
         o.delta = float2(dx, dy);
         o.patch = 0.0;
         o.slope = slope;
+        o.shade = shade;
         return o;
     }
 
@@ -488,6 +545,7 @@ nonisolated extension ZuriGlobeRenderer {
         o.delta = float2(dx, dy);
         o.patch = 1.0;
         o.slope = float3(0.0);
+        o.shade = float2(0.0, 1.0);
         return o;
     }
 
@@ -662,25 +720,26 @@ nonisolated extension ZuriGlobeRenderer {
         albedo = mix(albedo, float3(0.941, 0.769, 0.486), smoothstep(0.76 - bw, 0.76 + bw, dry)); // golden sand #F0C47C
         albedo = mix(albedo, float3(0.949, 0.718, 0.400), smoothstep(0.90 - bw, 0.90 + bw, dry)); // deep erg sand #F2B766
 
-        // The land's normal is the real one, from the extruded grid (see zuriGlobeVertex): its slope at
-        // full lift, scaled to the lift this zoom actually has. Steep ground is bare stone (cooler up
-        // high), raised desert is dark red-brown hamada, and high rugged ground carries snow.
+        // The land's normal is the real one, from the extruded mesh (see zuriGlobeVertex): its slope at
+        // full lift, scaled to the lift this zoom actually has. Steep and high ground is bare stone
+        // (cooler up high), raised desert is dark red-brown hamada, and the heights carry snow.
         dt = sampleSmooth(detail, s, world).rgb;      // g city lights (r, b: the old normal map, unused)
         float liftT = globeLiftScale(zoom) / GLOBE_LIFT_REF;
         Ng = normalize(float3(in.slope.xy * liftT, 1.0));
         float steep = length(in.slope.xy);
         float desert = smoothstep(0.72, 0.88, bm.r) * (1.0 - bm.g);
         float rockNoise = zwNoise(gq * 2.0 + 5.0) - 0.5;
-        float rock = max(smoothstep(0.22, 0.55, steep + bm.b * 0.15 + rockNoise * 0.05),
-                         desert * smoothstep(0.24, 0.50, bm.b) * 0.8) * wild;
-        float3 stone = mix(ROCK, ROCK_HIGH, smoothstep(0.35, 0.70, bm.b));
-        float3 hamada = mix(float3(0.66, 0.44, 0.31), float3(0.52, 0.40, 0.34), smoothstep(0.45, 0.90, bm.b));
+        float high = in.shade.x, hollow = in.slope.z;
+        float rock = max(smoothstep(1.0, 2.6, steep + high * 0.5 + rockNoise * 0.12),
+                         desert * smoothstep(0.10, 0.26, high) * 0.8) * wild;
+        float3 stone = mix(ROCK, ROCK_HIGH, smoothstep(0.30, 0.65, high));
+        float3 hamada = mix(float3(0.66, 0.44, 0.31), float3(0.52, 0.40, 0.34), smoothstep(0.12, 0.40, high));
         albedo = mix(albedo, mix(stone, hamada, desert), rock * 0.9);
-        // Snow line: about 0.6 of the world's height in the tropics, falling toward the poles and a
-        // little higher over desert; only on slopes, peaks and ridges, so a high plateau stays bare.
-        float rugged = max(smoothstep(0.22, 0.55, steep), smoothstep(0.006, 0.030, in.slope.z));
-        float snowLine = 0.60 - 0.30 * smoothstep(20.0, 60.0, abs(90.0 - world.y * 180.0)) + 0.10 * desert;
-        float snowCap = smoothstep(snowLine, snowLine + 0.08, bm.b + rockNoise * 0.04) * rugged * wild;
+        // Snow line: about 0.6 of the world's height in the tropics, falling toward the poles and
+        // higher over dry land. Ridges and peaks take snow first and valleys last, so a range reads
+        // as white crests over bare flanks and a high dry plateau stays bare.
+        float snowLine = 0.62 - 0.47 * smoothstep(18.0, 60.0, abs(lat)) + 0.14 * smoothstep(0.45, 0.80, bm.r);
+        float snowCap = smoothstep(snowLine, snowLine + 0.07, high - hollow * 0.16 + rockNoise * 0.02) * wild;
         float sw = max(fwidth(bm.g) * 1.5, 0.06);
         float snow = max(smoothstep(0.5 - sw, 0.5 + sw, bm.g), snowCap);
         albedo = mix(albedo, float3(0.93, 0.95, 0.98), snow);
@@ -744,10 +803,12 @@ nonisolated extension ZuriGlobeRenderer {
         }
         albedo = mix(albedo, style.greenHigh.rgb, R.high * 0.45 * reliefW);
         albedo = mix(albedo, style.bareSteep.rgb, R.bare * 0.6 * reliefW);
-        // No marched or painted shadows on the land: its light and shade come from the real surface.
-        const float gShadow = 1.0;
+        // The land's shade is the real surface's: its own cast shadow and how deep it sits among its
+        // surroundings (both from zuriGlobeVertex, at the lift this zoom has).
+        float gShadow = in.shade.y;
+        float sunk = in.slope.z * globeLiftScale(zoom) / GLOBE_LIFT_REF;
         float orbitW = 1.0 - flat;
-        float3 globeRelief = (zoom < 8.5 && isLand > 0.0) ? zuriRealRelief(Ng, 0.0, gShadow, style) : float3(1.0);
+        float3 globeRelief = (zoom < 8.5 && isLand > 0.0) ? zuriRealRelief(Ng, clamp(sunk, -1.0, 1.0), gShadow, style) : float3(1.0);
 
         // Land: clay lighting like the buildings. Wrapped key light on the tilted normal, purple-blue
         // shadow tint and a soft sky fill from above (the flat map keeps exactly this, so the ground
@@ -778,8 +839,9 @@ nonisolated extension ZuriGlobeRenderer {
         float3 sunC = globeSun(ndl, night);
         float3 skyC = night ? SKY_MOON : SKY_DAY;
         float lambert = saturate((dot(Nw, L) + 0.06) / 1.06);
-        float sunK = lambert * mix(0.28, 1.0, gShadow) * planetDay;
-        float skyK = (0.5 + 0.5 * Ng.z) * twilight;
+        float sunK = lambert * mix(0.30, 1.0, gShadow) * planetDay;
+        // Valleys see less of the sky and ridges more.
+        float skyK = (0.5 + 0.5 * Ng.z) * clamp(1.0 - sunk * 0.9, 0.45, 1.25) * twilight;
         float3 physLand = albedo * (sunC * sunK + skyC * skyK + 0.02) * (night ? 0.7 : 1.0);
         physLand = night ? physLand : globeTone(physLand);
         landColour = mix(landColour, physLand, orbit);
@@ -1021,7 +1083,7 @@ nonisolated extension ZuriGlobeRenderer {
     // One tree's frame on the (raised) globe: the earth-centred ground point and its local axes.
     struct TreeFrame { float3 ground; float3 up; float3 east; float3 north; float size; float visible; };
 
-    TreeFrame treeFrame(float4 t, constant GlobeUniforms &u, texture2d<float> land, texture2d<float> biome, sampler ls) {
+    TreeFrame treeFrame(float4 t, constant GlobeUniforms &u, texture2d<float> heights, sampler ls) {
         float lat = t.x * PI_F / 180.0, lon = t.y * PI_F / 180.0;
         float3 up = float3(cos(lat) * cos(lon), cos(lat) * sin(lon), sin(lat));
         float3 east = float3(-sin(lon), cos(lon), 0.0);
@@ -1033,7 +1095,7 @@ nonisolated extension ZuriGlobeRenderer {
         f.up = lu;
         f.east = le * c + ln * sn;
         f.north = -le * sn + ln * c;
-        float lift = globeLift(globeWorldUV(t.x, t.y), u, biome, land, ls);
+        float lift = globeLift(globeWorldUV(t.x, t.y), u, heights, ls);
         f.ground = lu * (R + lift);
         // Trees grow out of the ground as the globe comes into view and sink back as it unrolls.
         f.size = t.z * smoothstep(0.0, 1.0, u.screen.w);
@@ -1045,9 +1107,9 @@ nonisolated extension ZuriGlobeRenderer {
     vertex TreeOut zuriTreeVertex(uint vid [[vertex_id]], uint iid [[instance_id]],
                                   const device TreeVertex *mesh [[buffer(0)]], constant GlobeUniforms &u [[buffer(1)]],
                                   const device float4 *trees [[buffer(2)]],
-                                  texture2d<float> land [[texture(0)]], texture2d<float> biome [[texture(1)]],
+                                  texture2d<float> land [[texture(0)]], texture2d<float> heights [[texture(1)]],
                                   sampler ls [[sampler(0)]]) {
-        TreeFrame f = treeFrame(trees[iid], u, land, biome, ls);
+        TreeFrame f = treeFrame(trees[iid], u, heights, ls);
         TreeVertex v = mesh[vid];
         float3 p = float3(v.position);
         float3 world = f.ground + (f.east * p.x + f.north * p.y + f.up * p.z) * f.size;
@@ -1091,9 +1153,9 @@ nonisolated extension ZuriGlobeRenderer {
     vertex ShadowOut zuriTreeShadowVertex(uint vid [[vertex_id]], uint iid [[instance_id]],
                                           const device TreeVertex *mesh [[buffer(0)]], constant GlobeUniforms &u [[buffer(1)]],
                                           const device float4 *trees [[buffer(2)]],
-                                          texture2d<float> land [[texture(0)]], texture2d<float> biome [[texture(1)]],
+                                          texture2d<float> land [[texture(0)]], texture2d<float> heights [[texture(1)]],
                                           sampler ls [[sampler(0)]]) {
-        TreeFrame f = treeFrame(trees[iid], u, land, biome, ls);
+        TreeFrame f = treeFrame(trees[iid], u, heights, ls);
         float3 p = float3(mesh[vid].position);
         float3 offset = (f.east * p.x + f.north * p.y + f.up * p.z) * f.size;
         float3 L = normalize(u.light.xyz);
@@ -1179,7 +1241,7 @@ nonisolated extension ZuriGlobeRenderer {
     vertex LabelOut zuriLabelVertex(uint vid [[vertex_id]], uint iid [[instance_id]],
                                     const device LabelVertex *mesh [[buffer(0)]], constant GlobeUniforms &u [[buffer(1)]],
                                     constant LabelInstance *labels [[buffer(2)]],
-                                    texture2d<float> land [[texture(0)]], texture2d<float> biome [[texture(1)]],
+                                    texture2d<float> land [[texture(0)]], texture2d<float> heights [[texture(1)]],
                                     sampler ls [[sampler(0)]]) {
         LabelInstance g = labels[iid];
         float t = u.camera.z;
@@ -1198,7 +1260,7 @@ nonisolated extension ZuriGlobeRenderer {
         float dy = (my - u.mercator.y) - u.mercatorLow.y;
         float3 plane = float3(dx * u.mercator.z, -dy * u.mercator.z, 0.0);
         float3 sphere = (toLocal * up) * R - float3(0.0, 0.0, R);
-        float lift = globeLift(globeWorldUV(g.anchor.x, g.anchor.y), u, biome, land, ls);
+        float lift = globeLift(globeWorldUV(g.anchor.x, g.anchor.y), u, heights, ls);
         float3 base = mix(sphere, plane, t) + lu * lift;
         LabelVertex mv = mesh[vid];
         float3 v = mv.position.xyz, n = mv.normal.xyz;
