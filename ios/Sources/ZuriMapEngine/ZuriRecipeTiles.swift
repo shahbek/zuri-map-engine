@@ -80,21 +80,22 @@ public nonisolated final class ZuriRecipeTiles: @unchecked Sendable {
     public func refreshRemoteCatalog(region: String = ZuriMapEngineHooks.hostedRecipeRegion) async {
         guard ZuriMapEngineHooks.hostedRecipeStreamingEnabled,
               let catalog = try? await ZuriMapDataClient.shared.catalog(region: region) else { return }
-        var added = false
-        lock.lock()
-        for file in catalog.files where file.f.hasSuffix(".zrt") {
-            guard let id = Self.tileID((file.f as NSString).deletingPathExtension) else { continue }
-            if index[id] != nil { continue }
-            if let local = downloaded[id] {
-                // A newer revision of a downloaded recipe replaces it on next use.
-                let size = (try? local.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
-                if size == file.b { continue }
-                downloaded[id] = nil
+        let added: Bool = lock.withLock {
+            var added = false
+            for file in catalog.files where file.f.hasSuffix(".zrt") {
+                guard let id = Self.tileID((file.f as NSString).deletingPathExtension) else { continue }
+                if index[id] != nil { continue }
+                if let local = downloaded[id] {
+                    // A newer revision of a downloaded recipe replaces it on next use.
+                    let size = (try? local.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+                    if size == file.b { continue }
+                    downloaded[id] = nil
+                }
+                if remote[id] == nil { added = true }
+                remote[id] = file
             }
-            if remote[id] == nil { added = true }
-            remote[id] = file
+            return added
         }
-        lock.unlock()
         if added { onCatalogUpdated?() }
     }
 
@@ -103,28 +104,30 @@ public nonisolated final class ZuriRecipeTiles: @unchecked Sendable {
     @discardableResult
     public func ensureRecipe(_ tile: DioramaTileID) async -> URL? {
         if let url = recipeURL(tile) { return url }
-        lock.lock()
-        if let task = inFlight[tile] { lock.unlock(); return await task.value }
-        guard ZuriMapEngineHooks.hostedRecipeStreamingEnabled, let file = remote[tile] else { lock.unlock(); return nil }
         let region = ZuriMapEngineHooks.hostedRecipeRegion
-        let task = Task<URL?, Never>(priority: .utility) {
-            guard let data = try? await ZuriMapDataClient.shared.fetchFile(file, region: region) else { return nil }
-            let dir = ZuriMapDataClient.shared.localDirectory(for: region).appendingPathComponent(file.d, isDirectory: true)
-            let url = dir.appendingPathComponent(file.f)
-            do {
-                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                try data.write(to: url, options: .atomic)
-            } catch { return nil }
-            DioramaProfiler.shared.note("[Recipe] \(tile.key) streamed (\(data.count / 1024) KB)")
-            return url
+        let pending: Task<URL?, Never>? = lock.withLock {
+            if let task = inFlight[tile] { return task }
+            guard ZuriMapEngineHooks.hostedRecipeStreamingEnabled, let file = remote[tile] else { return nil }
+            let task = Task<URL?, Never>(priority: .utility) {
+                guard let data = try? await ZuriMapDataClient.shared.fetchFile(file, region: region) else { return nil }
+                let dir = ZuriMapDataClient.shared.localDirectory(for: region).appendingPathComponent(file.d, isDirectory: true)
+                let url = dir.appendingPathComponent(file.f)
+                do {
+                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    try data.write(to: url, options: .atomic)
+                } catch { return nil }
+                DioramaProfiler.shared.note("[Recipe] \(tile.key) streamed (\(data.count / 1024) KB)")
+                return url
+            }
+            inFlight[tile] = task
+            return task
         }
-        inFlight[tile] = task
-        lock.unlock()
+        guard let task = pending else { return nil }
         let url = await task.value
-        lock.lock()
-        inFlight[tile] = nil
-        if let url { downloaded[tile] = url; remote[tile] = nil }
-        lock.unlock()
+        lock.withLock {
+            inFlight[tile] = nil
+            if let url { downloaded[tile] = url; remote[tile] = nil }
+        }
         return url
     }
 
