@@ -61,9 +61,9 @@ public nonisolated enum ZuriQuality: String, CaseIterable, Identifiable, Sendabl
     public func effectiveShadowMapSize(thermal: ProcessInfo.ThermalState) -> Int {
         switch thermal {
         case .nominal: return shadowMapSize
-        case .fair: return max(1024, shadowMapSize / 2)
+        case .fair: return Swift.max(1024, shadowMapSize / 2)
         case .serious, .critical: return 1024
-        @unknown default: return max(1024, shadowMapSize / 2)
+        @unknown default: return Swift.max(1024, shadowMapSize / 2)
         }
     }
     /// Max only: finer, longer screen-space reflection march.
