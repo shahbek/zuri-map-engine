@@ -18,18 +18,28 @@ public nonisolated final class ZuriMetalIOLoader: @unchecked Sendable {
     }
 
     public let device: MTLDevice
+    #if !targetEnvironment(simulator)
     private let ioQueue: MTLIOCommandQueue?
+    #endif
 
     public init(device: MTLDevice) {
         self.device = device
+        #if !targetEnvironment(simulator)
         let desc = MTLIOCommandQueueDescriptor()
         desc.type = .concurrent
         desc.priority = .normal
         self.ioQueue = try? device.makeIOCommandQueue(descriptor: desc)
+        #endif
     }
 
     /// True when the device supports hardware `MTLIOCommandQueue` DMA streaming.
-    public var supportsMetalIO: Bool { ioQueue != nil }
+    public var supportsMetalIO: Bool {
+        #if !targetEnvironment(simulator)
+        ioQueue != nil
+        #else
+        false
+        #endif
+    }
 
     /// Loads one or more byte slices from `url` directly into newly allocated `MTLBuffer`s.
     /// Respects Swift task cancellation before and during the IO command buffer.
@@ -41,6 +51,7 @@ public nonisolated final class ZuriMetalIOLoader: @unchecked Sendable {
         try Task.checkCancellation()
         guard !slices.isEmpty else { return [] }
 
+        #if !targetEnvironment(simulator)
         if let ioQueue, let handle = try? device.makeIOHandle(url: url),
            let cmd = ioQueue.makeCommandBuffer() {
             var buffers: [MTLBuffer] = []
@@ -74,9 +85,11 @@ public nonisolated final class ZuriMetalIOLoader: @unchecked Sendable {
             }
             return resultBuffers
         }
+        #endif
 
         // Fallback: background memory-mapped read into shared Metal buffers.
         try Task.checkCancellation()
+        let fallbackOptions: MTLResourceOptions = storageMode.contains(.storageModePrivate) ? .storageModeShared : storageMode
         let mapped = try Data(contentsOf: url, options: .mappedIfSafe)
         var buffers: [MTLBuffer] = []
         buffers.reserveCapacity(slices.count)
@@ -89,7 +102,7 @@ public nonisolated final class ZuriMetalIOLoader: @unchecked Sendable {
             }
             let buf: MTLBuffer? = mapped.withUnsafeBytes { raw in
                 guard let base = raw.baseAddress else { return nil }
-                return device.makeBuffer(bytes: base.advanced(by: slice.sourceOffset), length: slice.length, options: storageMode)
+                return device.makeBuffer(bytes: base.advanced(by: slice.sourceOffset), length: slice.length, options: fallbackOptions)
             }
             guard let buf else { throw CocoaError(.fileReadUnknown) }
             buffers.append(buf)
