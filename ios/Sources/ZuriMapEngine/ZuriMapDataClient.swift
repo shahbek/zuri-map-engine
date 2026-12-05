@@ -95,6 +95,7 @@ public nonisolated final class ZuriMapDataClient: @unchecked Sendable {
         public static let darGlobe = "dar-globe"
         public static let darTerrain = "dar-terrain"
         public static let darRecipes = "dar-recipes"
+        public static let darGpuTiles = "dar-gpu-tiles"
         public static let darLandmarks = "dar-landmarks"
         public static let darSkillTiles = "dar-skill-tiles"
         public static let skillTiles = "skill-tiles"
@@ -246,6 +247,72 @@ public nonisolated final class ZuriMapDataClient: @unchecked Sendable {
         }
         progress(Int64(data.count), Int64(file.b))
         return data
+    }
+
+    /// Reads file metadata (`Content-Length`, `ETag`, `Accept-Ranges`) with a lightweight `HEAD` call.
+    public func headMetadata(
+        _ file: ZuriMapDataFile,
+        region: String
+    ) async throws -> (contentLength: Int64, etag: String?, acceptsRanges: Bool) {
+        guard isSafeComponent(file.d), isSafeComponent(file.f),
+              let url = endpoint(
+                  "scenery/file",
+                  region: region,
+                  query: [
+                      URLQueryItem(name: "d", value: file.d),
+                      URLQueryItem(name: "f", value: file.f),
+                      URLQueryItem(name: "s", value: file.s),
+                  ]
+              ) else {
+            throw ZuriMapDataError.invalidPath
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "HEAD"
+        let (_, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw ZuriMapDataError.unavailable
+        }
+        let len = http.expectedContentLength > 0 ? http.expectedContentLength : Int64(file.b)
+        let etag = http.value(forHTTPHeaderField: "ETag")
+        let accepts = (http.value(forHTTPHeaderField: "Accept-Ranges") ?? "").lowercased().contains("bytes")
+        return (len, etag, accepts)
+    }
+
+    /// Fetches a half-open byte slice `[range.lowerBound, range.upperBound)` via HTTP `Range`
+    /// (`206 Partial Content`), allowing GPU-ready tile chunks or headers to stream without pulling
+    /// the whole file.
+    public func fetchRange(
+        _ file: ZuriMapDataFile,
+        region: String,
+        range: Range<Int64>
+    ) async throws -> Data {
+        guard !range.isEmpty, range.lowerBound >= 0 else { return Data() }
+        guard isSafeComponent(file.d), isSafeComponent(file.f),
+              let url = endpoint(
+                  "scenery/file",
+                  region: region,
+                  query: [
+                      URLQueryItem(name: "d", value: file.d),
+                      URLQueryItem(name: "f", value: file.f),
+                      URLQueryItem(name: "s", value: file.s),
+                  ]
+              ) else {
+            throw ZuriMapDataError.invalidPath
+        }
+        var request = URLRequest(url: url)
+        request.setValue("bytes=\(range.lowerBound)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw ZuriMapDataError.unavailable }
+        if http.statusCode == 206 {
+            return data
+        }
+        if http.statusCode == 200 {
+            let start = Int(range.lowerBound)
+            let end = min(Int(range.upperBound), data.count)
+            guard start <= end else { throw ZuriMapDataError.unavailable }
+            return data.subdata(in: start..<end)
+        }
+        throw ZuriMapDataError.unavailable
     }
 
     /// Synchronises a hosted pack into `destination` (defaults to `localDirectory(for: region)`).
