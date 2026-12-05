@@ -3,7 +3,7 @@ import Foundation
 /// Zuri 3D Map Engine — reusable Apple Metal 3D city renderer, globe, lighting,
 /// shaders, tile formats and shared hosted map-data client.
 public nonisolated enum ZuriMapEngine {
-    public static let version = "0.5.0"
+    public static let version = "0.6.0"
 }
 
 /// Footprint of a bespoke landmark owned by the host app so procedural recipe

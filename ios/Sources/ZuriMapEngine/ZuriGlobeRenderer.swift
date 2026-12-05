@@ -77,9 +77,20 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
     private var puffPipeline: MTLRenderPipelineState?
     private var noDepth: MTLDepthStencilState?
     private var puffDepth: MTLDepthStencilState?
-    private var vertexBuffer: MTLBuffer?
-    private var indexBuffer: MTLBuffer?
-    private var indexCount = 0
+    /// The globe's ground is 32 x 16 chunks of 11.25°, each an n x n grid the vertex function builds
+    /// from the vertex number: one index buffer holds the grid for every detail level.
+    private var chunkIndices: MTLBuffer?
+    private var chunkLevels: [(cells: Int, offset: Int, count: Int)] = []
+    /// The world's real elevation (`globe_height.zr16`, 0...1, sea exactly 0), mip-mapped: the globe
+    /// mesh is pushed out by it and shaded from it.
+    private var globeHeight: MTLTexture?
+    /// The highest ground (0...1) in each chunk, for the in-view test.
+    private var chunkTop = [Float](repeating: 0, count: 512)
+    /// Empties the depth buffer after the raised globe, so the rest of the frame draws as before.
+    private var depthResetPipeline: MTLRenderPipelineState?
+    private var depthReset: MTLDepthStencilState?
+    /// Triangles in the last globe draw (diagnostics).
+    public private(set) var globeTriangles = 0
     private var puffVertices: MTLBuffer?
     private var puffIndices: MTLBuffer?
     /// One draw per cumulus variant: index range in the shared buffer and its instances.
@@ -197,6 +208,11 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
             c.destinationAlphaBlendFactor = .one
         }
         labelPipeline = pipeline("zuriLabelVertex", "zuriLabelFragment", blend: true)
+        depthResetPipeline = pipeline("zuriDepthResetVertex", "zuriShadowClearFragment", blend: false) { c in c.writeMask = [] }
+        let resetDescriptor = MTLDepthStencilDescriptor()
+        resetDescriptor.depthCompareFunction = .always
+        resetDescriptor.isDepthWriteEnabled = true
+        depthReset = device.makeDepthStencilState(descriptor: resetDescriptor)
         let depthDescriptor = MTLDepthStencilDescriptor()
         depthDescriptor.depthCompareFunction = .always
         depthDescriptor.isDepthWriteEnabled = false
@@ -220,7 +236,7 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
         s.sAddressMode = .repeat; s.tAddressMode = .clampToEdge
         s.maxAnisotropy = 16
         sampler = device.makeSamplerState(descriptor: s)
-        buildMesh(device: device)
+        buildChunkMesh(device: device)
         buildPuffMesh(device: device)
         buildLabelMesh(device: device)
         let started = CACurrentMediaTime()
@@ -230,6 +246,7 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
             ?? ZuriTextures.load(device: device, name: "dar_coast", ext: "png", gray: true)
         biome = ZuriTextures.load(device: device, name: "globe_biome", ext: "png", gray: false)
         detail = ZuriTextures.load(device: device, name: "globe_detail", ext: "png", gray: false)
+        loadGlobeHeight(device: device)
         darGlow = ZuriTextures.loadR16(device: device, name: "dar_glow") ?? Self.blackTexture(device: device)
         let relief = ZuriTerrain.dem(device: device)
         hasDEM = relief != nil
@@ -243,51 +260,159 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
         loadTrees(device: device)
         // Move static globe, cloud, gem, patch and tree buffers into private GPU memory in one blit.
         let staticBuffers: [MTLBuffer?] = [
-            vertexBuffer, indexBuffer, puffVertices, puffIndices, puffs, labelVertices,
+            chunkIndices, puffVertices, puffIndices, puffs, labelVertices,
             patchVertices, treeVertices, treeIndices, treeInstances
         ] + patchIndices.map { Optional($0) }
         let copied = ZuriGPU.privateCopies(staticBuffers, device: device)
         if copied.count == staticBuffers.count {
-            vertexBuffer = copied[0]; indexBuffer = copied[1]
-            puffVertices = copied[2]; puffIndices = copied[3]; puffs = copied[4]
-            labelVertices = copied[5]; patchVertices = copied[6]
-            treeVertices = copied[7]; treeIndices = copied[8]; treeInstances = copied[9]
+            chunkIndices = copied[0]
+            puffVertices = copied[1]; puffIndices = copied[2]; puffs = copied[3]
+            labelVertices = copied[4]; patchVertices = copied[5]
+            treeVertices = copied[6]; treeIndices = copied[7]; treeInstances = copied[8]
             if !patchIndices.isEmpty {
-                patchIndices = copied[10...].compactMap { $0 }
+                patchIndices = copied[9...].compactMap { $0 }
             }
         }
-        guard skyPipeline != nil, globePipeline != nil, land != nil else {
+        guard skyPipeline != nil, globePipeline != nil, land != nil, chunkIndices != nil else {
             print("[ZuriEngine] globe unavailable (pipelines or land texture missing)"); return nil
         }
-        print("[ZuriEngine] globe ready: \(indexCount / 3) triangles, \(puffCount) clouds, \(treeCount) trees, textures in \(String(format: "%.3f", CACurrentMediaTime() - started))s")
+        print("[ZuriEngine] globe ready: \(chunkLevels.count) mesh levels, peak \(chunkTop.max() ?? 0), \(puffCount) clouds, \(treeCount) trees, textures in \(String(format: "%.3f", CACurrentMediaTime() - started))s")
     }
 
-    /// A latitude/longitude grid (about 0.35° x 0.35°, poles at ±89.5°) carrying each vertex's Mercator
-    /// position. The vertex shader pushes every land vertex out by the world height, so this grid is
-    /// the globe's real terrain; its 1024 x 512 cells are `GLOBE_CELL` in the shader (keep them equal).
-    private func buildMesh(device: MTLDevice) {
-        let columns = 1024, rows = 512
-        var vertices: [SIMD2<Float>] = []
-        vertices.reserveCapacity((columns + 1) * (rows + 1))
-        for row in 0...rows {
-            let lat = 89.5 - 179.0 * Double(row) / Double(rows)
-            let latRad = lat * .pi / 180
-            let y = 0.5 - log(tan(.pi / 4 + latRad / 2)) / (2 * .pi)
-            for column in 0...columns {
-                vertices.append(SIMD2(Float(Double(column) / Double(columns)), Float(y)))
+    /// Grid indices for one chunk at each detail level (8, 32, 64 and 128 cells a side: 1.4° down to
+    /// 0.09°, one height texel). `zuriGlobeVertex` turns a vertex number into its place on the globe.
+    private func buildChunkMesh(device: MTLDevice) {
+        var indices: [UInt16] = []
+        indices.reserveCapacity((64 + 1024 + 4096 + 16384) * 6)
+        for cells in [8, 32, 64, 128] {
+            let start = indices.count
+            let stride = cells + 1
+            for row in 0..<cells {
+                for column in 0..<cells {
+                    let a = UInt16(row * stride + column), b = a + 1
+                    let c = a + UInt16(stride), d = c + 1
+                    indices.append(a); indices.append(c); indices.append(b)
+                    indices.append(b); indices.append(c); indices.append(d)
+                }
+            }
+            chunkLevels.append((cells: cells, offset: start * 2, count: indices.count - start))
+        }
+        chunkIndices = device.makeBuffer(bytes: indices, length: indices.count * 2)
+    }
+
+    /// The elevation texture and each chunk's highest ground. Without the file the globe stays flat.
+    private func loadGlobeHeight(device: MTLDevice) {
+        guard let grid = ZuriTextures.decodeR16(name: "globe_height") else {
+            print("[ZuriEngine] globe_height.zr16 missing: the globe has no relief")
+            globeHeight = Self.blackTexture(device: device)
+            return
+        }
+        let width = grid.width, height = grid.height
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Unorm, width: width, height: height, mipmapped: true)
+        descriptor.usage = .shaderRead
+        guard let texture = device.makeTexture(descriptor: descriptor) else {
+            globeHeight = Self.blackTexture(device: device)
+            return
+        }
+        texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0, withBytes: grid.values, bytesPerRow: width * 2)
+        ZuriTextures.generateMipmaps(device: device, texture: texture)
+        globeHeight = texture
+        grid.values.withUnsafeBufferPointer { values in
+            for cy in 0..<16 {
+                // Chunk rows run from 89.5° north in steps of 179° / 16; texture rows from 90° north.
+                let north = 89.5 - 179.0 * Double(cy) / 16, south = 89.5 - 179.0 * Double(cy + 1) / 16
+                let y0 = max(Int((90 - north) / 180 * Double(height)) - 2, 0)
+                let y1 = min(Int((90 - south) / 180 * Double(height)) + 3, height)
+                for cx in 0..<32 {
+                    let x0 = max(cx * width / 32 - 2, 0), x1 = min((cx + 1) * width / 32 + 3, width)
+                    var top: UInt16 = 0
+                    for y in y0..<y1 {
+                        let rowStart = y * width
+                        top = max(top, UnsafeBufferPointer(rebasing: values[(rowStart + x0)..<(rowStart + x1)]).max() ?? 0)
+                    }
+                    chunkTop[cy * 32 + cx] = Float(top) / 65535
+                }
             }
         }
-        var indices: [UInt32] = []
-        for row in 0..<rows {
-            for column in 0..<columns {
-                let a = UInt32(row * (columns + 1) + column), b = a + 1
-                let c = a + UInt32(columns + 1), d = c + 1
-                indices += [a, c, b, b, c, d]
+    }
+
+    /// Metres of lift for the highest ground at this zoom (the shader's `globeLiftScale`).
+    private static func liftScale(zoom: Double) -> Double {
+        let f = min(max((zoom - 6.5) / 2, 0), 1)
+        return 330_000 * exp2(-max(zoom - 3, 0) * 0.6) * (1 - f * f * (3 - 2 * f))
+    }
+
+    /// The chunks to draw finely (in view and facing the camera) and coarsely (all the rest, as a
+    /// cheap backdrop), from the same placement `zuriGlobeVertex` uses: each chunk is judged by nine
+    /// points across it, pushed out by its highest ground.
+    private func selectChunks(camera: ZuriCamera, matrices m: ZuriCamera.Matrices, worldMetres: Double,
+                              lift: Double) -> (fine: [UInt32], coarse: [UInt32]) {
+        let R = Double(ZuriMercator.earthRadius)
+        let t = min(max(camera.flatness, 0), 1)
+        let lat0 = camera.latitude * .pi / 180, lon0 = camera.longitude * .pi / 180
+        let sinLat0 = sin(lat0), cosLat0 = cos(lat0)
+        let unit = ZuriMercator.unit(latitude: camera.latitude, longitude: camera.longitude)
+        let columns = 65, rows = 33
+        var points = [SIMD3<Double>](repeating: .zero, count: columns * rows)
+        var facing = [Double](repeating: 0, count: columns * rows)
+        var shift = [Double](repeating: 0, count: columns)
+        var sinLon = [Double](repeating: 0, count: columns), cosLon = [Double](repeating: 0, count: columns)
+        for i in 0..<columns {
+            var dx = Double(i) / 64 - Double(unit.x)
+            dx -= dx.rounded()
+            shift[i] = dx
+            let dl = (Double(i) * 5.625 - 180) * .pi / 180 - lon0
+            sinLon[i] = sin(dl); cosLon[i] = cos(dl)
+        }
+        let up = SIMD3<Double>(0, 0, 1)
+        for j in 0..<rows {
+            let lat = (89.5 - 179.0 * Double(j) / 32) * .pi / 180
+            let dy = 0.5 - log(tan(.pi / 4 + lat / 2)) / (2 * .pi) - Double(unit.y)
+            let sinLat = sin(lat), cosLat = cos(lat)
+            for i in 0..<columns {
+                let s = SIMD3<Double>(cosLat * sinLon[i], sinLat * cosLat0 - cosLat * sinLat0 * cosLon[i],
+                                      sinLat * sinLat0 + cosLat * cosLat0 * cosLon[i])
+                let sphere = s * R - SIMD3<Double>(0, 0, R)
+                let plane = SIMD3<Double>(shift[i] * worldMetres, -dy * worldMetres, 0)
+                let p = sphere + (plane - sphere) * t
+                let lean = s + (up - s) * t
+                let leanLength = simd_length(lean)
+                let n = leanLength > 1e-6 ? lean / leanLength : up
+                let toEye = m.eye - p
+                points[j * columns + i] = p
+                facing[j * columns + i] = simd_dot(n, toEye) / max(simd_length(toEye), 1e-3)
             }
         }
-        vertexBuffer = device.makeBuffer(bytes: vertices, length: vertices.count * MemoryLayout<SIMD2<Float>>.stride)
-        indexBuffer = device.makeBuffer(bytes: indices, length: indices.count * 4)
-        indexCount = indices.count
+        // Left, right, bottom, top and the eye's own plane, as unit planes in local metres.
+        let vp = m.viewProjection
+        func clipRow(_ r: Int) -> SIMD4<Double> { SIMD4(vp.columns.0[r], vp.columns.1[r], vp.columns.2[r], vp.columns.3[r]) }
+        let r0 = clipRow(0), r1 = clipRow(1), r3 = clipRow(3)
+        let planes = [r3 + r0, r3 - r0, r3 + r1, r3 - r1, r3].map { $0 / max(simd_length(SIMD3($0.x, $0.y, $0.z)), 1e-12) }
+        var fine: [UInt32] = [], coarse: [UInt32] = []
+        fine.reserveCapacity(512); coarse.reserveCapacity(512)
+        for cy in 0..<16 {
+            for cx in 0..<32 {
+                // On the unrolling map a chunk across the far meridian would stretch over the whole
+                // world: it is never in view there, so it is left out.
+                if t > 0 && shift[2 * cx + 2] < shift[2 * cx] { continue }
+                var back = true
+                var reach = [Double](repeating: -.infinity, count: planes.count)
+                for j in (2 * cy)...(2 * cy + 2) {
+                    for i in (2 * cx)...(2 * cx + 2) {
+                        let index = j * columns + i
+                        if !(facing[index] < -0.06) { back = false }
+                        let p = SIMD4<Double>(points[index], 1)
+                        for k in 0..<planes.count { reach[k] = max(reach[k], simd_dot(planes[k], p)) }
+                    }
+                }
+                // The surface bulges up to 16 km between the points; its ground stands up to the lift.
+                let margin = 20_000 + Double(chunkTop[cy * 32 + cx]) * lift
+                let outside = reach.contains { $0 < -margin }
+                let id = UInt32(cx | (cy << 5))
+                if back || outside { coarse.append(id) } else { fine.append(id) }
+            }
+        }
+        return (fine, coarse)
     }
 
     /// The two guide labels as one buffer: a soft ground disc, extruded stroke-font lettering and a 3D
@@ -574,7 +699,8 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
             attempts += 1
             let lat = (rng.next() * 2 - 1) * 60, lon = rng.next() * 360 - 180
             if abs(lat + 6.8) < 12 && abs(lon - 39.3) < 15 { continue }
-            let altitude = R * (0.035 + 0.015 * rng.next())
+            // Above the highest raised ground (the roof of the world stands about 0.05 R tall).
+            let altitude = R * (0.062 + 0.015 * rng.next())
             let size = R * (0.05 + 0.03 * rng.next())
             let variant = min(Int(rng.next() * Float(byVariant.count)), byVariant.count - 1)
             let yaw = rng.next() * 2 * .pi
@@ -649,7 +775,7 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
 
     public func draw(_ encoder: MTLRenderCommandEncoder, camera: ZuriCamera, size: CGSize, pixels: CGSize, night: Bool, style: ZuriStyle,
               matrices precomputedMatrices: ZuriCamera.Matrices? = nil) {
-        guard let skyPipeline, let globePipeline, let vertexBuffer, let indexBuffer, let land else { return }
+        guard let skyPipeline, let globePipeline, let chunkIndices, let land else { return }
         let m = precomputedMatrices ?? camera.matrices(size: size)
         var u = ZuriGlobeUniforms()
         u.viewProjection = DioramaFrame.float(m.viewProjection)
@@ -681,11 +807,12 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
         let forward = -eye
         let right = simd_normalize(simd_cross(forward, simd_length(simd_cross(forward, hint)) > 1e-4 ? hint : SIMD3(0, 1, 0)))
         let screenUp = simd_cross(right, forward)
-        // From orbit the sun comes in low from the side (a dramatic raking light with a visible soft
-        // terminator); as the globe unrolls it eases back to the map's studio light so the flat map
-        // and the city keep their look.
+        // From orbit the sun comes in from the upper left about a third of the way up the sky: low
+        // enough that every range throws a long shadow and shows a lit and a shaded flank, high enough
+        // that the valleys between them still catch light. As the globe unrolls it eases back to the
+        // map's studio light so the flat map and the city keep their look.
         let studio = simd_normalize(-0.55 * right + 0.62 * screenUp + 0.56 * eye)
-        let raking = simd_normalize(-0.80 * right + 0.50 * screenUp + 0.22 * eye)
+        let raking = simd_normalize(-0.70 * right + 0.46 * screenUp + 0.55 * eye)
         let f = Float(min(max(camera.flatness, 0), 1))
         let orbitBlend = Float(min(max((camera.zoom - 4.5) / 3.0, 0), 1))
         let lightDir = simd_normalize(simd_mix(raking, studio, SIMD3(repeating: max(f, orbitBlend))))
@@ -703,7 +830,23 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
             u.h0 = atmosphere.0; u.h1 = atmosphere.1; u.h2 = atmosphere.2; u.h3 = atmosphere.3
         }
         let area = ZuriMapEngineHooks.serviceArea
-        u.serviceArea = SIMD4(Float(area.latitude), Float(area.longitude), Float(area.radiusKm), 0)
+        // The globe mesh this frame: the chunks in view at a detail that keeps a cell a few points
+        // wide (and the triangle count bounded), the rest coarse; the height mip follows the cell size
+        // and eases between levels so the relief sharpens smoothly as the camera comes down.
+        let lift = Self.liftScale(zoom: camera.zoom)
+        let chunks = selectChunks(camera: camera, matrices: m, worldMetres: worldMetres, lift: lift)
+        let globeZoom: Double = camera.zoom
+        var cells: Int = 128
+        if lift <= 0 || globeZoom < 3.2 { cells = 32 } else if globeZoom < 4.2 { cells = 64 }
+        while cells > 32 && chunks.fine.count * cells * cells * 2 > 1_300_000 { cells /= 2 }
+        var eased: Double = 0
+        if globeZoom < 3.2 { eased = 2 }
+        else if globeZoom < 3.7 { eased = 2 - (globeZoom - 3.2) * 2 }
+        else if globeZoom < 4.2 { eased = 1 }
+        else if globeZoom < 4.7 { eased = 1 - (globeZoom - 4.2) * 2 }
+        let coarsest: Double = cells == 32 ? 2 : cells == 64 ? 1 : 0
+        let mip = Float(Swift.max(eased, coarsest))
+        u.serviceArea = SIMD4(Float(area.latitude), Float(area.longitude), Float(area.radiusKm), mip)
 
         let diagnostics = ZuriDiagnostics.shared.skipped
         encoder.pushDebugGroup("Zuri sky and globe")
@@ -719,7 +862,6 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
         }
 
         encoder.setRenderPipelineState(globePipeline)
-        encoder.setVertexBuffer(vertexBuffer, offset: 0, index: 0)
         bindLift(encoder, land: land)
         encoder.setFragmentTexture(land, index: 0)
         encoder.setFragmentTexture(tanzania ?? land, index: 1)
@@ -733,7 +875,29 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
         encoder.setFragmentBytes(&look, length: MemoryLayout<ZuriStyle>.stride, index: 2)
         encoder.setFragmentSamplerState(sampler, index: 0)
         if !diagnostics.contains(.globe) {
-            encoder.drawIndexedPrimitives(type: .triangle, indexCount: indexCount, indexType: .uint32, indexBuffer: indexBuffer, indexBufferOffset: 0)
+            // While the ground is raised it is real 3D: mountains hide what lies behind them. The depth
+            // is then emptied again, so the Dar patch, the props and the city draw over it as before.
+            let raised = lift > 0 && depthResetPipeline != nil && depthReset != nil
+            if raised { encoder.setDepthStencilState(puffDepth) }
+            var drawn = 0
+            func drawChunks(_ ids: [UInt32], cells: Int, mip: Float) {
+                guard !ids.isEmpty, let grid = chunkLevels.first(where: { $0.cells == cells }) else { return }
+                var tier = SIMD4<Float>(Float(cells), mip, 0, 0)
+                encoder.setVertexBytes(ids, length: ids.count * MemoryLayout<UInt32>.stride, index: 0)
+                encoder.setVertexBytes(&tier, length: MemoryLayout<SIMD4<Float>>.stride, index: 2)
+                encoder.drawIndexedPrimitives(type: .triangle, indexCount: grid.count, indexType: .uint16, indexBuffer: chunkIndices,
+                                              indexBufferOffset: grid.offset, instanceCount: ids.count)
+                drawn += ids.count * grid.count / 3
+            }
+            drawChunks(chunks.fine, cells: cells, mip: mip)
+            drawChunks(chunks.coarse, cells: 8, mip: Swift.max(mip, 4))
+            globeTriangles = drawn
+            if raised, let depthResetPipeline {
+                encoder.setRenderPipelineState(depthResetPipeline)
+                encoder.setDepthStencilState(depthReset)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                encoder.setDepthStencilState(noDepth)
+            }
         }
 
         // The raised Dar patch, painted far to near (no depth: the globe is the backdrop).
@@ -817,10 +981,11 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
         encoder.popDebugGroup()
     }
 
-    /// The ground-lift inputs (`globeLift`) for vertex functions: land at 0, biome at 1, the sampler.
+    /// The ground-lift inputs (`globeLift`) for vertex functions: land at 0, the world's elevation at
+    /// 1, the sampler.
     private func bindLift(_ encoder: MTLRenderCommandEncoder, land: MTLTexture) {
         encoder.setVertexTexture(land, index: 0)
-        encoder.setVertexTexture(biome ?? land, index: 1)
+        encoder.setVertexTexture(globeHeight ?? land, index: 1)
         encoder.setVertexSamplerState(sampler, index: 0)
     }
 
