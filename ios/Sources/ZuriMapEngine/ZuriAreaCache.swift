@@ -165,45 +165,52 @@ public nonisolated enum ZuriAreaCache {
 
     // MARK: Store
 
+    /// Encodes a `DioramaBakedTile` into `"Z4AC"` LZ4-compressed binary data suitable for
+    /// `ZuriAreaCache`, `ZuriGpuTileCache`, and `dar-gpu-tiles` uploads.
+    public static func encode(_ baked: DioramaBakedTile) -> Data? {
+        var w = Data()
+        var capacity: Int = baked.vertices.count + baked.indices.count
+        capacity += baked.light.count + baked.instances.count
+        capacity += baked.extras.count + 65_536
+        w.reserveCapacity(capacity)
+        func u32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { w.append(contentsOf: $0) } }
+        func i32(_ v: Int) { withUnsafeBytes(of: Int32(truncatingIfNeeded: v).littleEndian) { w.append(contentsOf: $0) } }
+        func f32(_ v: Float) { u32(v.bitPattern) }
+        func blob(_ d: Data) { u32(UInt32(d.count)); w.append(d) }
+        w.append(contentsOf: Array("ZAC1".utf8))
+        u32(formatVersion)
+        i32(baked.tile.x); i32(baked.tile.y); i32(baked.version)
+        f32(baked.halfX); f32(baked.halfY)
+        i32(baked.vertexCount); i32(baked.indexCount); i32(baked.instanceCount)
+        i32(baked.lightSize); i32(baked.heightSize); i32(baked.shellBase); i32(baked.groundIndexCount)
+        blob(baked.vertices); blob(baked.indices); blob(baked.instances); blob(baked.light); blob(baked.extras)
+        blob(baked.heights.withUnsafeBytes { Data($0) })
+        blob(baked.glows.withUnsafeBytes { Data($0) })
+        u32(UInt32(baked.modules.count))
+        for module in baked.modules {
+            let name = Data(module.name.utf8)
+            u32(UInt32(name.count)); w.append(name)
+            i32(module.first); i32(module.count)
+        }
+        u32(UInt32(baked.chunks.count))
+        for chunk in baked.chunks {
+            i32(chunk.indexStart); i32(chunk.indexCount)
+            f32(chunk.minimum.x); f32(chunk.minimum.y); f32(chunk.minimum.z)
+            f32(chunk.maximum.x); f32(chunk.maximum.y); f32(chunk.maximum.z)
+            w.append(chunk.shell ? 1 : 0)
+        }
+        guard let compressed = try? (w as NSData).compressed(using: .lz4) as Data else { return nil }
+        var packed = Data(capacity: 4 + compressed.count)
+        packed.append(contentsOf: lz4Magic)
+        packed.append(compressed)
+        return packed
+    }
+
     /// Writes the area in the background (never blocks the caller), then trims the folder.
     public static func store(_ baked: DioramaBakedTile, recipeBytes: Int) {
         guard let url = url(baked.tile, recipeBytes: recipeBytes) else { return }
         DispatchQueue.global(qos: .background).async {
-            var w = Data()
-            var capacity: Int = baked.vertices.count + baked.indices.count
-            capacity += baked.light.count + baked.instances.count
-            capacity += baked.extras.count + 65_536
-            w.reserveCapacity(capacity)
-            func u32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { w.append(contentsOf: $0) } }
-            func i32(_ v: Int) { withUnsafeBytes(of: Int32(truncatingIfNeeded: v).littleEndian) { w.append(contentsOf: $0) } }
-            func f32(_ v: Float) { u32(v.bitPattern) }
-            func blob(_ d: Data) { u32(UInt32(d.count)); w.append(d) }
-            w.append(contentsOf: Array("ZAC1".utf8))
-            u32(formatVersion)
-            i32(baked.tile.x); i32(baked.tile.y); i32(baked.version)
-            f32(baked.halfX); f32(baked.halfY)
-            i32(baked.vertexCount); i32(baked.indexCount); i32(baked.instanceCount)
-            i32(baked.lightSize); i32(baked.heightSize); i32(baked.shellBase); i32(baked.groundIndexCount)
-            blob(baked.vertices); blob(baked.indices); blob(baked.instances); blob(baked.light); blob(baked.extras)
-            blob(baked.heights.withUnsafeBytes { Data($0) })
-            blob(baked.glows.withUnsafeBytes { Data($0) })
-            u32(UInt32(baked.modules.count))
-            for module in baked.modules {
-                let name = Data(module.name.utf8)
-                u32(UInt32(name.count)); w.append(name)
-                i32(module.first); i32(module.count)
-            }
-            u32(UInt32(baked.chunks.count))
-            for chunk in baked.chunks {
-                i32(chunk.indexStart); i32(chunk.indexCount)
-                f32(chunk.minimum.x); f32(chunk.minimum.y); f32(chunk.minimum.z)
-                f32(chunk.maximum.x); f32(chunk.maximum.y); f32(chunk.maximum.z)
-                w.append(chunk.shell ? 1 : 0)
-            }
-            guard let compressed = try? (w as NSData).compressed(using: .lz4) as Data else { return }
-            var packed = Data(capacity: 4 + compressed.count)
-            packed.append(contentsOf: lz4Magic)
-            packed.append(compressed)
+            guard let packed = encode(baked) else { return }
             lock.lock(); defer { lock.unlock() }
             do { try packed.write(to: url, options: .atomic) } catch { return }
             knownFiles?.insert(url.lastPathComponent)
