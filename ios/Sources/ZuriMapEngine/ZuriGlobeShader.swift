@@ -120,10 +120,14 @@ nonisolated extension ZuriGlobeRenderer {
 
     // Samples the global DEM outside Tanzania and blends smoothly into the high-resolution
     // country-wide Tanzania DEM (`tanzania_height.zr16`, ~650 m/texel) inside `u.tanzania`.
+    // Blended in progressively as you zoom past continent view (`zoom 5.5..8.0`) so East Africa
+    // stays 100% seamless with the global DEM from orbit (zero rectangular dent or border step).
     float sampleGlobeOrTzHeight(float2 wuv, constant GlobeUniforms &u,
                                 texture2d<float> heights, texture2d<float> tzHeights,
                                 sampler ls, float mip) {
         float hGlob = heights.sample(ls, wuv, level(mip)).r;
+        float tzZoomW = smoothstep(5.5, 8.0, u.camera.w);
+        if (tzZoomW <= 0.0) return hGlob;
         float lat = 90.0 - wuv.y * 180.0;
         float lon = wuv.x * 360.0 - 180.0;
         float4 tw = u.tanzania; // x=south, y=west, z=north, w=east
@@ -134,7 +138,7 @@ nonisolated extension ZuriGlobeRenderer {
             float2 tuv = float2((lon - tw.y) / (tw.w - tw.y), (tw.z - lat) / (tw.z - tw.x));
             float tzMip = max(mip - 2.0, 0.0);
             float hTz = tzHeights.sample(ls, saturate(tuv), level(tzMip)).r;
-            float w = smoothstep(0.0, 0.4, inside);
+            float w = smoothstep(0.0, 0.6, inside) * tzZoomW;
             return mix(hGlob, hTz, w);
         }
         return hGlob;
@@ -482,7 +486,8 @@ nonisolated extension ZuriGlobeRenderer {
             float mip = tier.y;
             float h0 = sampleGlobeOrTzHeight(wuv, u, heights, tzHeights, ls, mip);
             // The surroundings' mean height (about six cells wide): higher than here in a valley.
-            float hWide = heights.sample(ls, wuv, level(mip + 2.6)).r;
+            // Sampled through the same DEM blend as h0 so cross-DEM baseline differences never create a dent.
+            float hWide = sampleGlobeOrTzHeight(wuv, u, heights, tzHeights, ls, mip + 2.6);
             // Open sea (nothing here, nothing near): flat, lit, no more reads.
             if (h0 + hWide > 0.0) {
                 float fade = globeDarFade(wuv, u);
@@ -536,6 +541,70 @@ nonisolated extension ZuriGlobeRenderer {
         o.patch = 0.0;
         o.slope = slope;
         o.shade = shade;
+        return o;
+    }
+
+    // Camera-local high-resolution Tanzania terrain patch: reuses the 128x128 chunk index buffer
+    // to draw a fine mesh around the camera when zoomed into Tanzania outside Dar (`zoom >= 6.5`),
+    // eliminating coarse 9.7 km triangle stair-stepping on Kilimanjaro, Meru, Ngorongoro & Usambara.
+    // `patchBox` = (southDeg, westDeg, northDeg, eastDeg).
+    vertex GlobeOut zuriTzPatchVertex(uint vid [[vertex_id]],
+                                      constant GlobeUniforms &u [[buffer(1)]],
+                                      constant float4 &patchBox [[buffer(2)]],
+                                      texture2d<float> land [[texture(0)]], texture2d<float> heights [[texture(1)]],
+                                      texture2d<float> tzHeights [[texture(2)]],
+                                      sampler ls [[sampler(0)]]) {
+        const uint cells = 128u;
+        float fx = float(vid % (cells + 1u)) / float(cells);
+        float fy = float(vid / (cells + 1u)) / float(cells);
+        float lonDeg = mix(patchBox.y, patchBox.w, fx);
+        float latDeg = mix(patchBox.z, patchBox.x, fy);
+        float lat = latDeg * PI_F / 180.0;
+        float latMerc = clamp(latDeg, -85.05112878, 85.05112878) * PI_F / 180.0;
+        float2 m = float2((lonDeg + 180.0) / 360.0, 0.5 - log(tan(PI_F / 4.0 + latMerc / 2.0)) / (2.0 * PI_F));
+        float lon = lonDeg * PI_F / 180.0;
+        float lat0 = u.camera.x * PI_F / 180.0, lon0 = u.camera.y * PI_F / 180.0;
+        float dl = lon - lon0;
+        float3 s = float3(cos(lat) * sin(dl),
+                          sin(lat) * cos(lat0) - cos(lat) * sin(lat0) * cos(dl),
+                          sin(lat) * sin(lat0) + cos(lat) * cos(lat0) * cos(dl));
+        float3 sphere = s * R - float3(0.0, 0.0, R);
+        float dx = (m.x - u.mercator.x) - u.mercatorLow.x;
+        dx -= round(dx);
+        float dy = (m.y - u.mercator.y) - u.mercatorLow.y;
+        float3 plane = float3(dx * u.mercator.z, -dy * u.mercator.z, 0.0);
+        float t = u.camera.z;
+        float3 n = normalize(mix(s, float3(0.0, 0.0, 1.0), t));
+        float2 wuv = float2(m.x, (90.0 - latDeg) / 180.0);
+        float liftK = globeLiftScale(u.camera.w);
+        float fade = globeDarFade(wuv, u);
+        float h0 = sampleGlobeOrTzHeight(wuv, u, heights, tzHeights, ls, 0.0);
+        float hWide = sampleGlobeOrTzHeight(wuv, u, heights, tzHeights, ls, 2.2);
+        float stepLon = max((patchBox.w - patchBox.y) / float(cells), 0.004) / 360.0;
+        float stepLat = max((patchBox.z - patchBox.x) / float(cells), 0.004) / 180.0;
+        float hE = sampleGlobeOrTzHeight(wuv + float2(stepLon, 0.0), u, heights, tzHeights, ls, 0.0);
+        float hW = sampleGlobeOrTzHeight(wuv - float2(stepLon, 0.0), u, heights, tzHeights, ls, 0.0);
+        float hN = sampleGlobeOrTzHeight(wuv - float2(0.0, stepLat), u, heights, tzHeights, ls, 0.0);
+        float hS = sampleGlobeOrTzHeight(wuv + float2(0.0, stepLat), u, heights, tzHeights, ls, 0.0);
+        float eastM = 2.0 * PI_F * R * max(cos(lat), 0.02);
+        float northM = PI_F * R;
+        float3 slope = float3(-(hE - hW) * GLOBE_LIFT_REF / (2.0 * stepLon * eastM),
+                              -(hN - hS) * GLOBE_LIFT_REF / (2.0 * stepLat * northM),
+                              (hWide - h0) * GLOBE_LIFT_REF / 40000.0) * fade;
+        float lift = h0 * fade * liftK;
+        float3 p = mix(sphere, plane, t) + n * lift;
+        // Encode border fade in `patch` (2.0 = interior, 1.5 = outer rim) so the fragment shader blends
+        // the patch edge seamlessly into the coarse globe with zero seam.
+        float border = smoothstep(0.0, 0.12, min(min(fx, 1.0 - fx), min(fy, 1.0 - fy)));
+        GlobeOut o;
+        o.position = u.viewProjection * float4(p, 1.0);
+        o.mercator = m;
+        o.normal = n;
+        o.local = p;
+        o.delta = float2(dx, dy);
+        o.patch = 1.5 + 0.5 * border;
+        o.slope = slope;
+        o.shade = float2(h0 * fade, 1.0);
         return o;
     }
 
@@ -640,6 +709,7 @@ nonisolated extension ZuriGlobeRenderer {
                                       texture2d<float> darCoast [[texture(2)]], texture2d<float> biome [[texture(3)]],
                                       texture2d<float> detail [[texture(4)]], texture2d<float> darGlow [[texture(5)]],
                                       texture2d<float> dem [[texture(6)]], texture2d<float> areaField [[texture(7)]],
+                                      texture2d<float> tzHeights [[texture(8)]],
                                       constant ZuriStyle &style [[buffer(2)]],
                                       sampler s [[sampler(0)]]) {
         // Facing and distance come from the interpolated position (exact). Interpolated per vertex across
@@ -655,10 +725,11 @@ nonisolated extension ZuriGlobeRenderer {
         float zoom = u.camera.w;
         float lon = in.mercator.x * 360.0 - 180.0;
         float lat = atan(sinh(PI_F * (1.0 - 2.0 * in.mercator.y))) * 180.0 / PI_F;
-        // While the raised Dar patch is drawn, the coarse grid leaves its slightly inset interior to it
-        // so the tapered patch perimeter overlaps cleanly with zero hairline seam.
+        // While the raised Dar patch is drawn, the coarse grid (and Tanzania local patch) leaves its
+        // slightly inset interior to it so the tapered patch perimeter overlaps cleanly with zero seam.
         float patchInset = 0.002;
-        if (in.patch < 0.5 && u.relief.z > 0.5
+        bool isDarPatch = (in.patch > 0.5 && in.patch < 1.25);
+        if (!isDarPatch && u.relief.z > 0.5
             && lat > u.dar.x + patchInset && lat < u.dar.z - patchInset
             && lon > u.dar.y + patchInset && lon < u.dar.w - patchInset) discard_fragment();
         float2 world = float2((lon + 180.0) / 360.0, (90.0 - lat) / 180.0);
@@ -746,21 +817,31 @@ nonisolated extension ZuriGlobeRenderer {
 
         // Biomes: wide, smooth blends in saturated game-map colours (rainforest, grass, savanna, dry
         // grass, sand, erg) whose borders wander with world-anchored noise.
-        float cityBlend = smoothstep(7.5, 11.5, zoom);
+        // Gate `cityBlend` by `darWeight` so ONLY Dar es Salaam transitions to flat `CITY_GROUND`!
+        // Outside Dar (Kilimanjaro, Meru, Ngorongoro, Usambara, Serengeti, Zanzibar), full biomes,
+        // per-pixel Tanzania DEM mountain relief, rock, snow, and multi-scale micro-detail stay active
+        // all the way to zoom 21.5.
+        float cityBlend = smoothstep(7.5, 11.5, zoom) * darWeight;
         float wild = 1.0 - cityBlend;
-        // Past zoom 11.5 the city ground replaces the biomes completely, so the whole world-surface
-        // block (two textures and about ten noise octaves per pixel) is skipped: a uniform branch.
         float3 bm = float3(0.5, 0.0, 0.0);
         float3 dt = float3(0.5, 0.0, 0.5);
         float3 Ng = float3(0.0, 0.0, 1.0);
         float forest = 0.0;
         float3 albedo = CITY_GROUND;
+        float high = in.shade.x;
+        float hollow = in.slope.z;
+        float tzDemW = 0.0;
         if (cityBlend < 1.0) {
         bm = sampleSmooth(biome, s, world).rgb;       // r dryness, g snow, b relief height
         forest = saturate(1.0 - bm.r * 1.5) * (1.0 - bm.g);
         float2 gq = world * float2(2048.0, 1024.0);   // ~20 km cells
         float wander = (zwNoise(gq * 0.5) - 0.5) * 0.10 + (zwNoise(gq * 1.7 + 7.0) - 0.5) * 0.05;
         float dry = bm.r + wander;
+        // Design contract: no desert/sand tan on Tanzanian plains — keep Tanzania's dry plains
+        // lush savanna / olive-green grass rather than desert gold.
+        float tzPlainMask = smoothstep(0.0, 0.4, min(min(lat - u.tanzania.x, u.tanzania.z - lat),
+                                                     min(lon - u.tanzania.y, u.tanzania.w - lon)));
+        dry = mix(dry, min(dry, 0.58), tzPlainMask);
         float bw = max(fwidth(dry) * 2.0, 0.10);
         albedo = float3(0.247, 0.541, 0.243);                                     // rainforest #3F8A3E
         albedo = mix(albedo, float3(0.416, 0.682, 0.259), smoothstep(0.30 - bw, 0.30 + bw, dry)); // grass #6AAE42
@@ -770,54 +851,143 @@ nonisolated extension ZuriGlobeRenderer {
         albedo = mix(albedo, float3(0.949, 0.718, 0.400), smoothstep(0.90 - bw, 0.90 + bw, dry)); // deep erg sand #F2B766
 
         // The land's normal is the real one, from the extruded mesh (see zuriGlobeVertex): its slope at
-        // full lift, scaled to the lift this zoom actually has. Steep and high ground is bare stone
-        // (cooler up high), raised desert is dark red-brown hamada, and the heights carry snow.
+        // full lift, scaled to the lift this zoom actually has. Inside Tanzania at zoom >= 5.5, upgrade
+        // to exact per-pixel bicubic sampling of `tanzania_height.zr16` (~650 m/texel) so Kilimanjaro,
+        // Meru, Ngorongoro and Usambara ridges, valleys and craters stay razor-sharp at every zoom.
         dt = sampleSmooth(detail, s, world).rgb;      // g city lights (r, b: the old normal map, unused)
         float liftT = globeLiftScale(zoom) / GLOBE_LIFT_REF;
-        Ng = normalize(float3(in.slope.xy * liftT, 1.0));
-        float steep = length(in.slope.xy);
-        float desert = smoothstep(0.72, 0.88, bm.r) * (1.0 - bm.g);
+        float2 slopeXY = in.slope.xy;
+        float tzZoomFrag = smoothstep(5.5, 7.8, zoom) * (1.0 - darWeight);
+        float insideTzFrag = min(min(lat - u.tanzania.x, u.tanzania.z - lat),
+                                 min(lon - u.tanzania.y, u.tanzania.w - lon));
+        tzDemW = smoothstep(0.0, 0.5, insideTzFrag) * tzZoomFrag;
+        if (tzDemW > 0.001) {
+            float2 tuv = float2((lon - u.tanzania.y) / (u.tanzania.w - u.tanzania.y),
+                                (u.tanzania.z - lat) / (u.tanzania.z - u.tanzania.x));
+            float2 tzSize = float2(tzHeights.get_width(), tzHeights.get_height());
+            float2 tzTexel = 1.0 / max(tzSize, float2(1.0));
+            float hC = sampleSmooth(tzHeights, s, saturate(tuv)).r;
+            float hE = sampleSmooth(tzHeights, s, saturate(tuv + float2(tzTexel.x, 0.0))).r;
+            float hW = sampleSmooth(tzHeights, s, saturate(tuv - float2(tzTexel.x, 0.0))).r;
+            float hN = sampleSmooth(tzHeights, s, saturate(tuv - float2(0.0, tzTexel.y))).r;
+            float hS = sampleSmooth(tzHeights, s, saturate(tuv + float2(0.0, tzTexel.y))).r;
+            float hBroad = tzHeights.sample(s, saturate(tuv), level(3.0)).r;
+            float tzEastM = (u.tanzania.w - u.tanzania.y) * 111320.0 * max(cos(lat * PI_F / 180.0), 0.1) * tzTexel.x;
+            float tzNorthM = (u.tanzania.z - u.tanzania.x) * 111132.0 * tzTexel.y;
+            float2 tzSlope = float2(-(hE - hW) * GLOBE_LIFT_REF / (2.0 * tzEastM),
+                                    -(hN - hS) * GLOBE_LIFT_REF / (2.0 * tzNorthM));
+            float tzHollow = (hBroad - hC) * GLOBE_LIFT_REF / 35000.0;
+            slopeXY = mix(slopeXY, tzSlope, tzDemW);
+            high = mix(high, hC, tzDemW);
+            hollow = mix(hollow, tzHollow, tzDemW);
+        }
+        // Keep physical mountain normals expressive at close zooms (use a readable relief gain so
+        // real 1:1 mountain slopes ~20-40 deg sculpt cleanly in directional sunlight).
+        float normalGain = max(liftT, 0.14 * tzDemW);
+        Ng = normalize(float3(slopeXY * normalGain, 1.0));
+        float steep = length(slopeXY) * mix(1.0, 0.14, tzDemW);
+        float desert = smoothstep(0.72, 0.88, bm.r) * (1.0 - bm.g) * (1.0 - tzPlainMask);
         float rockNoise = zwNoise(gq * 2.0 + 5.0) - 0.5;
-        float high = in.shade.x, hollow = in.slope.z;
-        float rock = max(smoothstep(1.0, 2.6, steep + high * 0.5 + rockNoise * 0.12),
+        float rock = max(smoothstep(0.85, 2.35, steep + high * 0.65 + rockNoise * 0.12),
                          desert * smoothstep(0.10, 0.26, high) * 0.8) * wild;
-        float3 stone = mix(ROCK, ROCK_HIGH, smoothstep(0.30, 0.65, high));
+        // Volcanic highland rock on Kilimanjaro / Meru / Ngorongoro slopes (darker basaltic ridges, lighter high scree)
+        float3 stone = mix(ROCK, ROCK_HIGH, smoothstep(0.28, 0.62, high));
         float3 hamada = mix(float3(0.66, 0.44, 0.31), float3(0.52, 0.40, 0.34), smoothstep(0.12, 0.40, high));
         float3 baseRock = mix(stone, hamada, desert);
 
-        // True 3D triplanar rock fractures + scalloped turf-over-rock overhang at mountain zoom (zero side-wall stretch)
-        float triFade = smoothstep(5.5, 8.8, zoom) * wild * (1.0 - smoothstep(0.25, 0.85, length(fwidth(gq * 6.0))));
+        // True 3D triplanar rock fractures + scalloped turf-over-rock overhang at mountain zoom,
+        // plus multi-scale world-metre (P) volcanic rock & alpine turf micro-detail up to zoom 21.5
+        // so close-up views of Kilimanjaro & Tanzania never look blurry or flat.
+        float triFade = smoothstep(5.5, 8.2, zoom) * wild;
         if (triFade > 0.01) {
             float3 aw = pow(abs(Ng), float3(4.0));
             aw /= max(aw.x + aw.y + aw.z, 1e-5);
-            float3 sp = float3(gq * 1.4, high * 22.0);
-            float2 rp = zuriGlobeTriRock(sp.yz) * aw.x + zuriGlobeTriRock(sp.xz) * aw.y + zuriGlobeTriRock(sp.xy) * aw.z;
-            float hR = rp.x, cR = rp.y;
-            float hRS = zuriGlobeTriRock(sp.yz - 0.14).x * aw.x + zuriGlobeTriRock(sp.xz - 0.14).x * aw.y + zuriGlobeTriRock(sp.xy - 0.14).x * aw.z;
-            float rNdotL = clamp(0.92 + (hR - hRS) * 3.8, 0.38, 1.48);
-            float rAO = clamp(0.58 + 0.42 * hR - 0.45 * cR, 0.22, 1.0);
-            float3 rockDetailed = baseRock * (0.68 + 0.56 * hR) * rNdotL * rAO;
+            // Macro mountain strata (~1.5 km cells) + meso (~180 m) + fine (~22 m) + close (~3.5 m),
+            // each band-limited by mpp so nothing aliases far away and nothing blurs up close.
+            float wMacro = 1.0 - smoothstep(0.25, 0.85, length(fwidth(gq * 6.0)));
+            float wMeso  = 1.0 - smoothstep(35.0, 140.0, mpp);
+            float wFine  = 1.0 - smoothstep(4.5, 18.0, mpp);
+            float wClose = 1.0 - smoothstep(0.6, 2.8, mpp);
 
-            float hT = sqrt(saturate(zwNoise(sp.yz * 0.92 + 4.1))) * aw.x
-                     + sqrt(saturate(zwNoise(sp.xz * 0.92 + 4.1))) * aw.y
-                     + sqrt(saturate(zwNoise(sp.xy * 0.92 + 4.1))) * aw.z;
+            float3 sp = float3(gq * 1.4, high * 22.0);
+            float2 rp = float2(0.5, 0.0);
+            if (wMacro > 0.01) {
+                float2 rMac = zuriGlobeTriRock(sp.yz) * aw.x + zuriGlobeTriRock(sp.xz) * aw.y + zuriGlobeTriRock(sp.xy) * aw.z;
+                rp = mix(rp, rMac, wMacro);
+            }
+            // World-metre multi-scale rock strata & crevices (anchored to exact local metres P)
+            float2 rLocal = float2(0.5, 0.0);
+            float localW = 0.0;
+            if (wMeso > 0.01) {
+                float2 rm = zuriGlobeTriRock(P * 0.0055 + float2(3.7, -8.1));
+                rLocal = mix(rLocal, rm, 0.55 * wMeso);
+                localW = max(localW, wMeso);
+            }
+            if (wFine > 0.01) {
+                float2 rf = zuriGlobeTriRock(P * 0.042 + float2(-14.2, 11.9));
+                rLocal = mix(rLocal, float2(rLocal.x * 0.55 + rf.x * 0.45, max(rLocal.y, rf.y * 0.85)), wFine);
+                localW = max(localW, wFine);
+            }
+            if (wClose > 0.01) {
+                float2 rc = zuriGlobeTriRock(P * 0.26 + float2(27.5, -19.3));
+                rLocal = mix(rLocal, float2(rLocal.x * 0.65 + rc.x * 0.35, max(rLocal.y, rc.y * 0.65)), wClose);
+                localW = max(localW, wClose);
+            }
+            float hR = mix(rp.x, rLocal.x, localW * 0.72);
+            float cR = max(rp.y * wMacro, rLocal.y * localW);
+            float hRS = mix(zuriGlobeTriRock(sp.xy - 0.14).x,
+                            zuriGlobeTriRock(P * 0.0055 + float2(3.56, -8.24)).x, localW * 0.72);
+            float rNdotL = clamp(0.92 + (hR - hRS) * 3.2, 0.42, 1.42);
+            float rAO = clamp(0.60 + 0.40 * hR - 0.42 * cR, 0.26, 1.0);
+            float3 rockDetailed = baseRock * (0.70 + 0.52 * hR) * rNdotL * rAO;
+
+            // Multi-scale turf / montane foliage variation (crisp up to zoom 21.5)
+            float hT = 0.5;
+            if (wMacro > 0.01) {
+                float tm = sqrt(saturate(zwNoise(sp.yz * 0.92 + 4.1))) * aw.x
+                         + sqrt(saturate(zwNoise(sp.xz * 0.92 + 4.1))) * aw.y
+                         + sqrt(saturate(zwNoise(sp.xy * 0.92 + 4.1))) * aw.z;
+                hT = mix(hT, tm, wMacro);
+            }
+            if (wMeso > 0.01) {
+                float t1 = zwNoise(P * 0.006 + float2(9.1, 2.7));
+                hT = mix(hT, hT * 0.55 + t1 * 0.45, wMeso * 0.8);
+            }
+            if (wFine > 0.01) {
+                float t2 = zwNoise(P * 0.055 + float2(-6.3, 18.4));
+                hT = mix(hT, hT * 0.62 + t2 * 0.38, wFine * 0.75);
+            }
+            if (wClose > 0.01) {
+                float t3 = zwNoise(P * 0.32 + float2(21.7, -9.5));
+                hT = mix(hT, hT * 0.70 + t3 * 0.30, wClose * 0.7);
+            }
+            // Perturb normal slightly with local micro-relief so sunlight catches ridges & scree up close
+            if (localW > 0.01) {
+                float freq = wFine > 0.3 ? 0.042 : 0.006;
+                float eM = max(mpp * 1.4, 0.5);
+                float hn0 = zwNoise(P * freq + float2(-6.3, 18.4));
+                float hnx = zwNoise((P + float2(eM, 0.0)) * freq + float2(-6.3, 18.4));
+                float hny = zwNoise((P + float2(0.0, eM)) * freq + float2(-6.3, 18.4));
+                float2 microSlope = float2(hn0 - hnx, hn0 - hny) * (0.32 + 0.36 * rock) * localW;
+                Ng = normalize(Ng + float3(microSlope, 0.0));
+            }
             float edgeF = (1.0 - rock) + (hT - hR) * 0.28;
             float mTurf = smoothstep(0.44, 0.50, edgeF);
             float lipM = saturate(mTurf * (1.0 - mTurf) * 4.0);
             float underS = smoothstep(0.24, 0.44, edgeF) * (1.0 - mTurf);
-            float3 surface = mix(rockDetailed * (1.0 - 0.52 * underS), albedo * (0.86 + 0.28 * hT), mTurf);
-            surface = mix(surface, float3(0.11, 0.09, 0.06), lipM * 0.72);
+            float3 surface = mix(rockDetailed * (1.0 - 0.46 * underS), albedo * (0.86 + 0.28 * hT), mTurf);
+            surface = mix(surface, float3(0.11, 0.09, 0.06), lipM * 0.65);
             albedo = mix(mix(albedo, baseRock, rock * 0.9), surface, triFade);
         } else {
             albedo = mix(albedo, baseRock, rock * 0.9);
         }
-        // Snow line: about 0.6 of the world's height in the tropics, falling toward the poles and
-        // higher over dry land. Ridges and peaks take snow first and valleys last, so a range reads
-        // as white crests over bare flanks and a high dry plateau stays bare.
-        float snowLine = 0.62 - 0.47 * smoothstep(18.0, 60.0, abs(lat)) + 0.14 * smoothstep(0.45, 0.80, bm.r);
-        float snowCap = smoothstep(snowLine, snowLine + 0.07, high - hollow * 0.16 + rockNoise * 0.02) * wild;
+        // Snow line: about 0.61 of the world's height in the tropics (Kibo = 5895/8600 = 0.685 -> snow;
+        // Mount Meru = 4562/8600 = 0.530 -> bare rock/forest, keeping Kibo as Tanzania's only snow peak).
+        float snowLine = 0.61 - 0.46 * smoothstep(18.0, 60.0, abs(lat)) + 0.12 * smoothstep(0.45, 0.80, bm.r);
+        float snowBreakup = (zwNoise(P * 0.004 + float2(5.2, -3.8)) - 0.5) * 0.035 * tzDemW;
+        float snowCap = smoothstep(snowLine, snowLine + 0.06, high - hollow * 0.14 + rockNoise * 0.02 + snowBreakup) * wild;
         float sw = max(fwidth(bm.g) * 1.5, 0.06);
-        float snow = max(smoothstep(0.5 - sw, 0.5 + sw, bm.g), snowCap);
+        float snow = max(smoothstep(0.5 - sw, 0.5 + sw, bm.g) * (1.0 - tzPlainMask), snowCap);
         albedo = mix(albedo, float3(0.93, 0.95, 0.98), snow);
         // Subtle natural variation so wide biomes are never one flat colour: three broad octaves of
         // smooth noise (about 25, 8 and 3 km) at a few percent, with a faint green / ochre drift; the
@@ -851,11 +1021,11 @@ nonisolated extension ZuriGlobeRenderer {
         albedo = mix(albedo, style.greenHigh.rgb, R.high * 0.45 * reliefW);
         albedo = mix(albedo, style.bareSteep.rgb, R.bare * 0.6 * reliefW);
         // The land's shade is the real surface's: its own cast shadow and how deep it sits among its
-        // surroundings (both from zuriGlobeVertex, at the lift this zoom has).
+        // surroundings (both from zuriGlobeVertex, or per-pixel Tanzania DEM when zoomed in).
         float gShadow = in.shade.y;
-        float sunk = in.slope.z * globeLiftScale(zoom) / GLOBE_LIFT_REF;
+        float sunk = hollow * max(globeLiftScale(zoom) / GLOBE_LIFT_REF, 0.16 * tzDemW);
         float orbitW = 1.0 - flat;
-        float3 globeRelief = (zoom < 8.5 && isLand > 0.0) ? zuriRealRelief(Ng, clamp(sunk, -1.0, 1.0), gShadow, style) : float3(1.0);
+        float3 globeRelief = ((zoom < 8.5 || tzDemW > 0.01) && isLand > 0.0) ? zuriRealRelief(Ng, clamp(sunk, -1.0, 1.0), gShadow, style) : float3(1.0);
 
         // Land: clay lighting like the buildings. Wrapped key light on the tilted normal, purple-blue
         // shadow tint and a soft sky fill from above (the flat map keeps exactly this, so the ground
@@ -868,10 +1038,10 @@ nonisolated extension ZuriGlobeRenderer {
         float3 lightTint = mix(SHADOW_TINT, float3(1.0), smoothstep(0.0, 0.85, lit));
         float hemi = 0.96 + 0.06 * saturate(dot(Nl, N));
         float3 landColour = night ? albedo * NIGHT_LAND_TINT * (0.75 + 0.5 * lit) : albedo * lightTint * (0.86 + 0.22 * lit) * hemi;
-        // Realistic relief on the flat map: the world normal map and relief height (faded out as Dar's
-        // own data takes over), the Dar elevation model inside its window.
+        // Realistic relief on the flat map: kept alive at ALL zooms outside Dar via `tzDemW` so
+        // Tanzania's mountains and craters stay crisply sculpted up to zoom 21.5.
         float orbit = orbitW;
-        float globeReliefW = isLand * (1.0 - smoothstep(6.5, 8.5, zoom)) * (1.0 - reliefW);
+        float globeReliefW = isLand * max(1.0 - smoothstep(6.5, 8.5, zoom), tzDemW) * (1.0 - reliefW);
         landColour *= mix(float3(1.0), globeRelief, globeReliefW);
         // From orbit the light is physical, with nothing painted: sunlight (moonlight at night) on the
         // relief normal, cut by the relief's own cast shadows and by the planet itself (the terminator
@@ -1024,6 +1194,7 @@ nonisolated extension ZuriGlobeRenderer {
             colour = mix(colour, night ? NIGHT_HORIZON : DAY_HORIZON * 1.12, haze);
         }
         float alpha = smoothstep(-0.02, 0.02, facing);
+        if (in.patch > 1.25) alpha *= saturate((in.patch - 1.5) * 2.0);
         return float4(colour, alpha);
     }
 
