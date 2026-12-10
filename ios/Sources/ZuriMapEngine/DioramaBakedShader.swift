@@ -1510,6 +1510,30 @@ public nonisolated enum DioramaBakedShader {
         return float4(in.colour * falloff * saturate(dot(N, L * rsqrt(max(d2, 1e-6)))), 0.0);
     }
 
+    // Isotropic 5-octave ridged rock fractures + crevice mask + mineral grain (triplanar plane eval)
+    static inline float3 zuriTriRockPlane(float2 uv) {
+        float n1 = bakedSoft(uv);
+        float n2 = bakedSoft(uv * 2.4 + float2(17.3, -11.7));
+        float n3 = bakedSoft(uv * 5.8 + float2(-31.1, 23.4));
+        float n4 = bakedSoft(uv * 14.5 + float2(7.1, -5.9));
+        float n5 = bakedSoft(uv * 31.0 + float2(-9.3, 14.2));
+        float r1 = 1.0 - abs(n1 * 2.0 - 1.0);
+        float r2 = 1.0 - abs(n2 * 2.0 - 1.0);
+        float r3 = 1.0 - abs(n3 * 2.0 - 1.0);
+        float h = r1 * 0.42 + r2 * 0.30 + r3 * 0.18 + n4 * 0.06 + n5 * 0.04;
+        float crack = pow(saturate((0.18 - min(r1, r2)) / 0.18), 1.6);
+        return float3(h, crack, n5);
+    }
+
+    // Pillowy 3D sculpted turf cushions (triplanar plane eval, zero grass strands)
+    static inline float zuriTriTurfPlane(float2 uv) {
+        float g1 = bakedSoft(uv + float2(4.1, 9.7));
+        float g2 = bakedSoft(uv * 2.3 + float2(-13.2, 21.5));
+        float g3 = bakedSoft(uv * 5.6 + float2(27.4, -19.1));
+        float g4 = bakedSoft(uv * 12.8 + float2(-6.3, 8.9));
+        return sqrt(saturate(g1)) * 0.44 + sqrt(saturate(g2)) * 0.32 + g3 * 0.16 + g4 * 0.08;
+    }
+
     fragment float4 bakedFragment(BakedOut in [[stage_in]],
                                   constant BakedUniforms &u [[buffer(0)]],
                                   texture2d<float> lightMap [[texture(0)]],
@@ -1660,24 +1684,66 @@ public nonisolated enum DioramaBakedShader {
             albedo *= mix(float3(1.0), bTint, 0.45 + 0.35 * biomeN);
 
             float steep = smoothstep(0.82, 0.52, geometric.z);
-            if (steep > 0.0) {
-                // Triplanar laterite-and-coral rock blending on steep slopes (no vertical 2D stretching).
+            // --- NATIVE PIXEL-RESOLUTION TRUE 3D TRIPLANAR PBR (zero side-wall stretch, 60fps) ---
+            // Isotropic 1:1:1 world-space triplanar projection weights |N|^4:
+            // X-facing vertical walls -> YZ plane; Y-facing vertical walls -> XZ plane; flat tops -> XY plane.
+            float pbrFade = 1.0 - smoothstep(1.2, 6.0, waterMpp);
+            if (pbrFade > 0.01) {
                 float3 aw = pow(abs(geometric), float3(4.0));
-                aw /= max(aw.x + aw.y + aw.z, 1e-4);
+                aw /= max(aw.x + aw.y + aw.z, 1e-5);
                 float3 sp = float3(shoreP, z);
-                float triMacro = aw.x * bakedSoftFbm(sp.yz * 0.065)
-                               + aw.y * bakedSoftFbm(sp.xz * 0.065)
-                               + aw.z * bakedSoftFbm(sp.xy * 0.065);
-                float triDetail = aw.x * bakedSoft(sp.yz * 0.34)
-                                + aw.y * bakedSoft(sp.xz * 0.34)
-                                + aw.z * bakedSoft(sp.xy * 0.34);
-                float3 laterite = float3(0.301677, 0.087243, 0.028991);
-                float3 ochre    = float3(0.414347, 0.237251, 0.099300);
-                float3 coral    = float3(0.361867, 0.313238, 0.227329);
-                float3 rockC = mix(laterite, ochre, triMacro);
-                rockC = mix(rockC, coral, nearSea * 0.55 * smoothstep(0.35, 0.72, triDetail));
-                rockC *= 0.88 + 0.22 * triDetail;
-                albedo = mix(albedo, rockC, steep * 0.88);
+
+                float rockScale = 0.095;
+                float3 rp = zuriTriRockPlane(sp.yz * rockScale) * aw.x
+                          + zuriTriRockPlane(sp.xz * rockScale) * aw.y
+                          + zuriTriRockPlane(sp.xy * rockScale) * aw.z;
+                float hRock = rp.x, rCrack = rp.y, rGrain = rp.z;
+
+                // Directional micro-normal lighting in triplanar space (NW sun)
+                float epsR = 0.14;
+                float hRockS = zuriTriRockPlane(sp.yz * rockScale - epsR).x * aw.x
+                             + zuriTriRockPlane(sp.xz * rockScale - epsR).x * aw.y
+                             + zuriTriRockPlane(sp.xy * rockScale - epsR).x * aw.z;
+                float rockNdotL = clamp(0.92 + (hRock - hRockS) * 4.2, 0.32, 1.55);
+                float rockAO = clamp(0.55 + 0.45 * hRock - 0.48 * rCrack, 0.18, 1.0);
+
+                // Coral limestone near the coast, laterite-basalt inland (linear space)
+                float3 coralDark = float3(0.095, 0.068, 0.043);
+                float3 coralMid  = float3(0.296, 0.234, 0.156);
+                float3 coralHi   = float3(0.571, 0.479, 0.342);
+                float3 rockDark  = mix(float3(0.033, 0.033, 0.037), coralDark, nearSea);
+                float3 rockMid   = mix(float3(0.119, 0.107, 0.095), coralMid,  nearSea);
+                float3 rockHi    = mix(float3(0.274, 0.242, 0.205), coralHi,   nearSea);
+                float3 rockAlb   = mix(rockDark, rockMid, hRock);
+                rockAlb = mix(rockAlb, rockHi, saturate((hRock - 0.66) * 2.8) * 0.55);
+                rockAlb *= (0.86 + 0.28 * rGrain) * rockNdotL * rockAO;
+
+                float turfScale = 0.088;
+                float hTurf = zuriTriTurfPlane(sp.yz * turfScale) * aw.x
+                            + zuriTriTurfPlane(sp.xz * turfScale) * aw.y
+                            + zuriTriTurfPlane(sp.xy * turfScale) * aw.z;
+                float epsG = 0.16;
+                float hTurfS = zuriTriTurfPlane(sp.yz * turfScale - epsG) * aw.x
+                             + zuriTriTurfPlane(sp.xz * turfScale - epsG) * aw.y
+                             + zuriTriTurfPlane(sp.xy * turfScale - epsG) * aw.z;
+                float turfNdotL = clamp(0.95 + (hTurf - hTurfS) * 4.6, 0.42, 1.52);
+                float turfAO = clamp(0.48 + 0.58 * hTurf, 0.32, 1.0);
+                float3 turfAlb = albedo * (0.76 + 0.48 * hTurf) * turfNdotL * turfAO;
+
+                // Crisp 3D scalloped turf-over-rock overhang seam + beveled sunlit rim + dark soil undercut lip
+                float vegMask = saturate(1.0 - steep * 1.15);
+                float edgeField = vegMask + (hTurf - hRock) * 0.30;
+                float mTurf = smoothstep(0.44, 0.50, edgeField);
+                float rimTopHL = smoothstep(0.48, 0.54, edgeField) * (1.0 - smoothstep(0.54, 0.62, edgeField));
+                float lipMask = saturate(mTurf * (1.0 - mTurf) * 4.0);
+                float underShadow = smoothstep(0.24, 0.44, edgeField) * (1.0 - mTurf);
+
+                float3 soilLip = float3(0.012, 0.008, 0.004);
+                float3 rockWithShadow = rockAlb * (1.0 - 0.58 * underShadow);
+                float3 turfWithRim = turfAlb * (1.0 + 0.24 * rimTopHL);
+                float3 pbrSurface = mix(rockWithShadow, turfWithRim, mTurf);
+                pbrSurface = mix(pbrSurface, soilLip, lipMask * 0.78);
+                albedo = mix(albedo, pbrSurface, pbrFade);
             }
             if (nearSea > 0.0 && z < 0.9) {
                 float sandy = (1.0 - smoothstep(0.35, 0.9, z)) * nearSea;

@@ -599,6 +599,19 @@ nonisolated extension ZuriGlobeRenderer {
         return mix(base, sampleCubic4(tex, s, uv), w);
     }
 
+    // Triplanar mountain rock fractures + crevice mask for zoomed-in globe terrain (zero side-wall stretch)
+    static inline float2 zuriGlobeTriRock(float2 uv) {
+        float n1 = zwNoise(uv);
+        float n2 = zwNoise(uv * 2.4 + float2(17.3, -11.7));
+        float n3 = zwNoise(uv * 5.8 + float2(-31.1, 23.4));
+        float r1 = 1.0 - abs(n1 * 2.0 - 1.0);
+        float r2 = 1.0 - abs(n2 * 2.0 - 1.0);
+        float r3 = 1.0 - abs(n3 * 2.0 - 1.0);
+        float h = r1 * 0.46 + r2 * 0.34 + r3 * 0.20;
+        float crack = pow(saturate((0.18 - min(r1, r2)) / 0.18), 1.6);
+        return float2(h, crack);
+    }
+
     fragment float4 zuriGlobeFragment(GlobeOut in [[stage_in]], constant GlobeUniforms &u [[buffer(0)]],
                                       texture2d<float> land [[texture(0)]], texture2d<float> tanzania [[texture(1)]],
                                       texture2d<float> darCoast [[texture(2)]], texture2d<float> biome [[texture(3)]],
@@ -747,7 +760,34 @@ nonisolated extension ZuriGlobeRenderer {
                          desert * smoothstep(0.10, 0.26, high) * 0.8) * wild;
         float3 stone = mix(ROCK, ROCK_HIGH, smoothstep(0.30, 0.65, high));
         float3 hamada = mix(float3(0.66, 0.44, 0.31), float3(0.52, 0.40, 0.34), smoothstep(0.12, 0.40, high));
-        albedo = mix(albedo, mix(stone, hamada, desert), rock * 0.9);
+        float3 baseRock = mix(stone, hamada, desert);
+
+        // True 3D triplanar rock fractures + scalloped turf-over-rock overhang at mountain zoom (zero side-wall stretch)
+        float triFade = smoothstep(5.5, 8.8, zoom) * wild * (1.0 - smoothstep(0.25, 0.85, length(fwidth(gq * 6.0))));
+        if (triFade > 0.01) {
+            float3 aw = pow(abs(Ng), float3(4.0));
+            aw /= max(aw.x + aw.y + aw.z, 1e-5);
+            float3 sp = float3(gq * 1.4, high * 22.0);
+            float2 rp = zuriGlobeTriRock(sp.yz) * aw.x + zuriGlobeTriRock(sp.xz) * aw.y + zuriGlobeTriRock(sp.xy) * aw.z;
+            float hR = rp.x, cR = rp.y;
+            float hRS = zuriGlobeTriRock(sp.yz - 0.14).x * aw.x + zuriGlobeTriRock(sp.xz - 0.14).x * aw.y + zuriGlobeTriRock(sp.xy - 0.14).x * aw.z;
+            float rNdotL = clamp(0.92 + (hR - hRS) * 3.8, 0.38, 1.48);
+            float rAO = clamp(0.58 + 0.42 * hR - 0.45 * cR, 0.22, 1.0);
+            float3 rockDetailed = baseRock * (0.68 + 0.56 * hR) * rNdotL * rAO;
+
+            float hT = sqrt(saturate(zwNoise(sp.yz * 0.92 + 4.1))) * aw.x
+                     + sqrt(saturate(zwNoise(sp.xz * 0.92 + 4.1))) * aw.y
+                     + sqrt(saturate(zwNoise(sp.xy * 0.92 + 4.1))) * aw.z;
+            float edgeF = (1.0 - rock) + (hT - hR) * 0.28;
+            float mTurf = smoothstep(0.44, 0.50, edgeF);
+            float lipM = saturate(mTurf * (1.0 - mTurf) * 4.0);
+            float underS = smoothstep(0.24, 0.44, edgeF) * (1.0 - mTurf);
+            float3 surface = mix(rockDetailed * (1.0 - 0.52 * underS), albedo * (0.86 + 0.28 * hT), mTurf);
+            surface = mix(surface, float3(0.11, 0.09, 0.06), lipM * 0.72);
+            albedo = mix(mix(albedo, baseRock, rock * 0.9), surface, triFade);
+        } else {
+            albedo = mix(albedo, baseRock, rock * 0.9);
+        }
         // Snow line: about 0.6 of the world's height in the tropics, falling toward the poles and
         // higher over dry land. Ridges and peaks take snow first and valleys last, so a range reads
         // as white crests over bare flanks and a high dry plateau stays bare.
