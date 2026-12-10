@@ -735,6 +735,8 @@ nonisolated extension ZuriGlobeRenderer {
                                       texture2d<float> dem [[texture(6)]], texture2d<float> areaField [[texture(7)]],
                                       texture2d<float> tzHeights [[texture(8)]],
                                       texture2d<float> tzDetail [[texture(9)]],
+                                      texture2d<float> tzBiome [[texture(10)]],
+                                      texture2d<float> tzMaterial [[texture(11)]],
                                       constant ZuriStyle &style [[buffer(2)]],
                                       sampler s [[sampler(0)]]) {
         // Facing and distance come from the interpolated position (exact). Interpolated per vertex across
@@ -856,6 +858,9 @@ nonisolated extension ZuriGlobeRenderer {
         float high = in.shade.x;
         float hollow = in.slope.z;
         float tzDemW = 0.0;
+        // Tanzania painted from real data (WorldCover + ecoregions + DEM zones): weight and material.
+        float tzPaint = 0.0;
+        float3 tzMat = float3(0.0);
         if (cityBlend < 1.0) {
         bm = sampleSmooth(biome, s, world).rgb;       // r dryness, g snow, b relief height
         forest = saturate(1.0 - bm.r * 1.5) * (1.0 - bm.g);
@@ -874,6 +879,20 @@ nonisolated extension ZuriGlobeRenderer {
         albedo = mix(albedo, float3(0.76, 0.68, 0.34), smoothstep(0.60 - bw, 0.60 + bw, dry)); // warm dry grass
         albedo = mix(albedo, float3(0.89, 0.69, 0.38), smoothstep(0.75 - bw, 0.75 + bw, dry)); // golden sand
         albedo = mix(albedo, float3(0.91, 0.62, 0.30), smoothstep(0.89 - bw, 0.89 + bw, dry)); // deep erg sand
+
+        // Inside the Tanzania window the baked biome paint replaces the dryness bands at every zoom (it
+        // fades in over the window's outer 0.8 degrees so the neighbours meet the globe bands softly).
+        if (u.flags.z > 0.5) {
+            float2 buv = float2((lon - u.tanzania.y) / (u.tanzania.w - u.tanzania.y),
+                                (u.tanzania.z - lat) / (u.tanzania.z - u.tanzania.x));
+            float edgeDeg = min(min(lat - u.tanzania.x, u.tanzania.z - lat), min(lon - u.tanzania.y, u.tanzania.w - lon));
+            float3 paint = sampleSmooth(tzBiome, s, saturate(buv)).rgb;
+            tzMat = sampleSmooth(tzMaterial, s, saturate(buv)).rgb;
+            tzPaint = smoothstep(0.0, 0.8, edgeDeg);
+            albedo = mix(albedo, paint, tzPaint);
+            forest = mix(forest, tzMat.r, tzPaint);
+            tzMat *= tzPaint;
+        }
 
         // The land's normal is the real one, from the extruded mesh (see zuriGlobeVertex): its slope at
         // full lift, scaled to the lift this zoom actually has. Inside Tanzania at zoom >= 5.5, upgrade
@@ -914,12 +933,14 @@ nonisolated extension ZuriGlobeRenderer {
                 tzCanopy = det.g * tzDemW;
                 tzRockAO = mix(1.0, det.b, tzDemW);
                 // Grounded earthy Tanzania grassland, flow-carved forested gullies & montane treeline
-                albedo = mix(albedo, float3(0.38, 0.48, 0.23), tzDemW * 0.42 * (1.0 - smoothstep(0.16, 0.30, high)));
+                // Older procedural tinting, only where the biome paint is missing.
+                float noPaint = 1.0 - tzPaint;
+                albedo = mix(albedo, float3(0.38, 0.48, 0.23), noPaint * tzDemW * 0.42 * (1.0 - smoothstep(0.16, 0.30, high)));
                 float flowBelt = smoothstep(0.28, 0.68, tzFlow) * (1.0 - smoothstep(0.36, 0.48, high));
-                albedo = mix(albedo, float3(0.11, 0.25, 0.13), flowBelt * 0.70);
-                albedo = mix(albedo, float3(0.12, 0.27, 0.14), smoothstep(0.22, 0.78, tzCanopy) * 0.76);
+                albedo = mix(albedo, float3(0.11, 0.25, 0.13), noPaint * flowBelt * 0.70);
+                albedo = mix(albedo, float3(0.12, 0.27, 0.14), noPaint * smoothstep(0.22, 0.78, tzCanopy) * 0.76);
                 float moorBelt = smoothstep(0.31, 0.40, high) * (1.0 - smoothstep(0.45, 0.54, high)) * tzDemW;
-                albedo = mix(albedo, float3(0.36, 0.37, 0.25), moorBelt * 0.65);
+                albedo = mix(albedo, float3(0.36, 0.37, 0.25), noPaint * moorBelt * 0.65);
             }
         }
         // Keep physical mountain normals expressive at close zooms (use a readable relief gain so
@@ -930,7 +951,7 @@ nonisolated extension ZuriGlobeRenderer {
         float desert = smoothstep(0.72, 0.88, bm.r) * (1.0 - bm.g) * (1.0 - tzPlainMask);
         float rockNoise = zwNoise(gq * 2.0 + 5.0) - 0.5;
         float rock = max(smoothstep(0.85, 2.35, steep + high * 0.65 + rockNoise * 0.12),
-                         desert * smoothstep(0.10, 0.26, high) * 0.8) * wild;
+                         desert * smoothstep(0.10, 0.26, high) * 0.8) * wild * (1.0 - tzPaint);
         // Volcanic highland rock on Kilimanjaro / Meru / Ngorongoro slopes (darker basaltic ridges, lighter high scree)
         float3 stone = mix(ROCK, ROCK_HIGH, smoothstep(0.28, 0.62, high));
         float3 hamada = mix(float3(0.66, 0.44, 0.31), float3(0.52, 0.40, 0.34), smoothstep(0.12, 0.40, high));
@@ -939,7 +960,9 @@ nonisolated extension ZuriGlobeRenderer {
         // True 3D triplanar rock fractures + scalloped turf-over-rock overhang at mountain zoom,
         // plus multi-scale world-metre (P) volcanic rock & alpine turf micro-detail up to zoom 21.5
         // so close-up views of Kilimanjaro & Tanzania never look blurry or flat.
-        float triFade = smoothstep(5.5, 8.2, zoom) * wild;
+        // Not inside Tanzania: there the biome paint carries the colour and a calm, material-driven
+        // detail (below) replaces the grainy triplanar rock.
+        float triFade = smoothstep(5.5, 8.2, zoom) * wild * (1.0 - tzPaint);
         if (triFade > 0.01) {
             float3 aw = pow(abs(Ng), float3(4.0));
             aw /= max(aw.x + aw.y + aw.z, 1e-5);
@@ -1022,13 +1045,46 @@ nonisolated extension ZuriGlobeRenderer {
         } else {
             albedo = mix(albedo, baseRock, rock * 0.9);
         }
+        // Tanzania close-up detail: soft, band-limited and driven by what the ground is. Woodland gets
+        // gentle crown mottling, farmland a patchwork of fields, rock and scree a slow tonal drift. Each
+        // layer fades out before its cells reach a pixel, so nothing sparkles or speckles.
+        if (tzPaint > 0.001) {
+            float wBroad = 1.0 - smoothstep(60.0, 220.0, mpp);
+            float wMeso = 1.0 - smoothstep(14.0, 50.0, mpp);
+            float wFine = 1.0 - smoothstep(1.6, 6.0, mpp);
+            float3 a = albedo;
+            if (wBroad > 0.01) {
+                float n1 = zwNoise(P * 0.0011 + float2(3.1, -7.4));
+                float n2 = zwNoise(P * 0.0042 + float2(-2.6, 5.9));
+                a *= 1.0 + ((n1 - 0.5) * 0.07 + (n2 - 0.5) * 0.04) * wBroad;
+            }
+            if (wMeso > 0.01) {
+                // Fields: rotated ~140 x 95 m plots, each a slightly different crop tone.
+                float2 fq = float2(dot(P, float2(0.80, 0.60)) / 140.0, dot(P, float2(-0.60, 0.80)) / 95.0);
+                float hf = zwHash(int2(floor(fq)));
+                float3 fieldTint = mix(float3(1.07, 1.01, 0.86), float3(0.88, 1.05, 0.93), hf);
+                fieldTint = mix(fieldTint, float3(1.0), smoothstep(0.35, 0.0, abs(hf - 0.5)) * 0.6);
+                a = mix(a, a * fieldTint, saturate(tzMat.b * 1.4) * wMeso);
+                // Mineral ground: a slow drift between warm and cool greys.
+                float m = zwNoise(P * 0.012 + float2(11.3, 4.2));
+                a *= 1.0 + (m - 0.5) * 0.10 * tzMat.g * wMeso;
+            }
+            if (wFine > 0.01) {
+                // Tree crowns: soft dark dabs ~9 m across, only where there is canopy.
+                float c1 = zwNoise(P * 0.11 + float2(-4.7, 9.3));
+                float crown = smoothstep(0.52, 0.80, c1) * saturate(tzMat.r * 1.3);
+                a *= 1.0 - crown * 0.20 * wFine;
+            }
+            albedo = mix(albedo, a, tzPaint * wild);
+        }
         // Snow line: about 0.61 of the world's height in the tropics (Kibo = 5895/8600 = 0.685 -> snow;
         // Mount Meru = 4562/8600 = 0.530 -> bare rock/forest, keeping Kibo as Tanzania's only snow peak).
         float snowLine = 0.61 - 0.46 * smoothstep(18.0, 60.0, abs(lat)) + 0.12 * smoothstep(0.45, 0.80, bm.r);
         float snowBreakup = (zwNoise(P * 0.004 + float2(5.2, -3.8)) - 0.5) * 0.035 * tzDemW;
         float snowCap = smoothstep(snowLine, snowLine + 0.06, high - hollow * 0.14 + rockNoise * 0.02 + snowBreakup) * wild;
         float sw = max(fwidth(bm.g) * 1.5, 0.06);
-        float snow = max(smoothstep(0.5 - sw, 0.5 + sw, bm.g) * (1.0 - tzPlainMask), snowCap);
+        // Inside Tanzania the biome paint already holds Kibo's ice (and only Kibo's).
+        float snow = max(smoothstep(0.5 - sw, 0.5 + sw, bm.g) * (1.0 - tzPlainMask), snowCap) * (1.0 - tzPaint);
         albedo = mix(albedo, float3(0.93, 0.95, 0.98), snow);
         // Subtle natural variation so wide biomes are never one flat colour: three broad octaves of
         // smooth noise (about 25, 8 and 3 km) at a few percent, with a faint green / ochre drift; the
