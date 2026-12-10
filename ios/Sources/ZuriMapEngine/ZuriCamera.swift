@@ -57,11 +57,18 @@ public struct ZuriCamera: Equatable, Sendable {
     public static let globeZoom: Double = 4.5
     public static let flatZoom: Double = 6
 
-    /// Maximum allowed zoom at a coordinate: full city detail inside/near the service area, tapering
-    /// smoothly down to `outsideServiceAreaMaximumZoom` far outside it.
+    /// Maximum allowed zoom at a coordinate: full zoom everywhere inside Tanzania (including
+    /// Kilimanjaro, Arusha, Zanzibar, Serengeti, Ngorongoro and Dar) and inside the active service
+    /// area, tapering smoothly down to `outsideServiceAreaMaximumZoom` outside Tanzania.
     public static func maximumZoom(latitude: Double, longitude: Double) -> Double {
         guard enforcesServiceAreaZoomCap else { return maximumZoom }
-        let km = ZuriMapEngineHooks.serviceArea.distanceKm(latitude: latitude, longitude: longitude)
+        // Tanzania bounds matching globe.json (south -12.5, west 28.5, north -0.5, east 41.5).
+        let dLat = max(0, max(-12.5 - latitude, latitude - (-0.5)))
+        let dLon = max(0, max(28.5 - longitude, longitude - 41.5))
+        if dLat == 0 && dLon == 0 { return maximumZoom }
+        let tzKm = hypot(dLat * 111.32, dLon * 111.32 * cos(latitude * .pi / 180))
+        let saKm = ZuriMapEngineHooks.serviceArea.distanceKm(latitude: latitude, longitude: longitude)
+        let km = min(tzKm, saKm)
         if km <= 12 { return maximumZoom }
         let t = min(max((km - 12) / 72, 0), 1)
         let s = t * t * (3 - 2 * t)

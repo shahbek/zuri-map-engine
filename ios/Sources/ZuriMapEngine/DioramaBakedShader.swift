@@ -473,6 +473,21 @@ public nonisolated enum DioramaBakedShader {
         float c = bakedHashU(i + float2(0, 1)), d = bakedHashU(i + float2(1, 1));
         return mix(mix(a, b, w.x), mix(c, d, w.x), w.y);
     }
+    // High-precision value noise for close-up micro-detail at large world coordinates (cityQ ~10 km).
+    // Splits uv into integer + fractional parts before scaling by an integer frequency so fract()
+    // keeps full 24-bit precision and finite-difference normals never stair-step into square flecks.
+    static float bakedSoftHP(float2 uv, float intFreq, float2 offset) {
+        float2 ui = floor(uv);
+        float2 uf = uv - ui;
+        float2 sf = uf * intFreq + offset;
+        float2 sfi = floor(sf);
+        float2 f = sf - sfi;
+        float2 i = ui * intFreq + sfi;
+        float2 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+        float a = bakedHashU(i), b = bakedHashU(i + float2(1, 0));
+        float c = bakedHashU(i + float2(0, 1)), d = bakedHashU(i + float2(1, 1));
+        return mix(mix(a, b, w.x), mix(c, d, w.x), w.y);
+    }
     static float bakedSoftFbm(float2 p) {
         float s = bakedSoft(p) * 0.5;
         p = float2(0.8 * p.x - 0.6 * p.y, 0.6 * p.x + 0.8 * p.y) * 2.03 + 3.1;
@@ -1571,24 +1586,24 @@ public nonisolated enum DioramaBakedShader {
         }
         float g4 = 0.50;
         if (wFine > 0.005) {
-            float2 u4 = float2(-0.6 * u1.x - 0.8 * u1.y, 0.8 * u1.x - 0.6 * u1.y) * 12.8 + float2(-6.3, 8.9);
-            g4 = bakedSoft(u4);
+            g4 = bakedSoftHP(uv, 4.0, float2(-6.3, 8.9));
         }
         float g5 = 0.50;
         if (wMicro > 0.005) {
-            float2 u5 = float2(0.8 * u1.x + 0.6 * u1.y, -0.6 * u1.x + 0.8 * u1.y) * 26.0 + float2(11.2, -8.4);
-            g5 = bakedSoft(u5);
+            g5 = bakedSoftHP(uv, 9.0, float2(11.2, -8.4));
         }
-        float h = sqrt(saturate(g1)) * 0.42
-                + mix(0.70, sqrt(saturate(g2)), wMeso) * 0.31
+        float h = sqrt(saturate(g1)) * 0.44
+                + mix(0.70, sqrt(saturate(g2)), wMeso) * 0.32
                 + mix(0.50, g3, wDet) * 0.16
-                + mix(0.50, g4, wFine) * 0.07
-                + mix(0.50, g5, wMicro) * 0.04;
+                + mix(0.50, g4, wFine) * 0.055
+                + mix(0.50, g5, wMicro) * 0.025;
         float tone = g1 * 0.55 + mix(0.55, g2, wMeso) * 0.30 + mix(0.50, g3, wDet) * 0.15;
         return float3(h, tone, g5);
     }
 
-    // Band-limited 5-scale compacted bare earth / laterite soil & coastal coral beach sand
+    // Band-limited 5-scale compacted bare earth / laterite soil & coastal coral beach sand.
+    // Uses high-precision integer-frequency noise for fine/micro octaves so close-up sand and dirt
+    // stay silky-smooth with zero float32 stair-step flecks.
     static inline float3 zuriSoilSandEval(float2 uv, float isSand, float wMeso, float wDet, float wFine, float wMicro) {
         float m1 = bakedSoft(uv * 0.18 + float2(-5.3, 12.4));
         float2 p2 = float2(0.8 * uv.x - 0.6 * uv.y, 0.6 * uv.x + 0.8 * uv.y) * 0.68 + float2(9.1, -14.8);
@@ -1597,34 +1612,56 @@ public nonisolated enum DioramaBakedShader {
         float m3 = 0.5;
         if (wDet > 0.005) {
             if (isSand > 0.5) {
-                float phase = (uv.x * 0.72 + uv.y * 0.69) * 11.2 + m1 * 5.2 + m2 * 2.1;
-                m3 = mix(0.5 + 0.5 * sin(phase), bakedSoft(uv * 1.9 + float2(3.2, -7.1)), 0.35);
+                // Soft wind-blown coastal sand ripples (~0.6 m wavelength), gently meandering
+                float2 uvLocal = uv - floor(uv * (1.0 / 64.0)) * 64.0;
+                float phase = (uvLocal.x * 0.72 + uvLocal.y * 0.69) * 9.5 + m1 * 4.2 + m2 * 1.8;
+                float ripple = 0.5 + 0.5 * sin(phase);
+                m3 = mix(ripple, bakedSoftHP(uv, 2.0, float2(3.2, -7.1)), 0.42);
             } else {
-                float n3 = bakedSoft(uv * 1.85 + float2(11.3, -8.7));
-                m3 = 1.0 - abs(n3 * 2.0 - 1.0) * 0.55;
+                float n3 = bakedSoftHP(uv, 2.0, float2(11.3, -8.7));
+                m3 = 1.0 - abs(n3 * 2.0 - 1.0) * 0.48;
             }
         }
 
         float pebble = 0.0, m4 = 0.5;
         if (wFine > 0.005) {
-            float2 p4 = float2(0.8 * uv.x - 0.6 * uv.y, 0.6 * uv.x + 0.8 * uv.y) * 5.8 + float2(-17.3, 6.4);
-            m4 = bakedSoft(p4);
-            float pv = bakedSoft(p4 * 1.63 + float2(23.1, -15.9));
-            pebble = smoothstep(0.74, 0.92, pv) * mix(1.0, 0.45, isSand);
+            m4 = bakedSoftHP(uv, 5.0, float2(-17.3, 6.4));
+            float pv = bakedSoftHP(uv, 8.0, float2(23.1, -15.9));
+            pebble = smoothstep(0.76, 0.94, pv) * mix(0.85, 0.25, isSand);
         }
 
         float g5 = 0.5;
         if (wMicro > 0.005) {
-            float2 p5 = float2(0.6 * uv.x + 0.8 * uv.y, -0.8 * uv.x + 0.6 * uv.y) * 21.0 + float2(5.1, -18.4);
-            g5 = bakedSoft(p5);
+            g5 = bakedSoftHP(uv, 14.0, float2(5.1, -18.4));
         }
 
-        float h = m1 * 0.26
-                + mix(0.5, m2, wMeso) * 0.24
-                + mix(0.5, m3, wDet)  * 0.22
-                + mix(0.5, m4 + pebble * 0.45, wFine) * 0.18
-                + mix(0.5, g5, wMicro) * 0.10;
+        // Keep fine/micro height amplitude gentle so close-up sand reads as fine grains, not pits
+        float fineW = mix(0.12, 0.06, isSand);
+        float microW = mix(0.04, 0.02, isSand);
+        float h = m1 * 0.30
+                + mix(0.5, m2, wMeso) * 0.26
+                + mix(0.5, m3, wDet)  * 0.24
+                + mix(0.5, m4 + pebble * 0.28, wFine) * fineW
+                + mix(0.5, g5, wMicro) * microW;
         return float3(h, pebble * wFine, g5);
+    }
+
+    // Band-limited multi-scale weathered Dar asphalt (same PBR rigor as terrain & mountains):
+    // macro age/sun-bleach drift, subtle worn tire-track sheen, fine crushed-basalt mineral
+    // aggregate with smooth micro-normals, and subtle hairline tar-sealed cracks up close.
+    static inline float4 zuriAsphaltEval(float2 uv, float wMeso, float wDet, float wFine, float wMicro) {
+        float a1 = bakedSoft(uv * 0.045 + float2(11.3, -4.7));
+        float a2 = mix(0.5, bakedSoft(uv * 0.22 + float2(-7.1, 15.2)), wMeso);
+        float a3 = mix(0.5, bakedSoftHP(uv, 2.0, float2(4.3, -9.8)), wDet);
+        float agg = mix(0.5, bakedSoftHP(uv, 7.0, float2(-13.7, 8.2)), wFine);
+        float micro = mix(0.5, bakedSoftHP(uv, 16.0, float2(19.4, -11.6)), wMicro);
+        float mineral = smoothstep(0.78, 0.95, bakedSoftHP(uv, 12.0, float2(-5.2, 17.9))) * wFine;
+        // Hairline sealed crack on older weathered stretches
+        float cf = bakedSoft(uv * 0.34 + float2(57.0, 23.0));
+        float crack = (1.0 - smoothstep(0.003, 0.011, abs(cf - 0.5))) * smoothstep(0.56, 0.72, a1) * wDet;
+        float h = a2 * 0.32 + a3 * 0.28 + agg * 0.24 + micro * 0.16 - crack * 0.18;
+        // x: height, y: macro age, z: mineral glint, w: crack
+        return float4(h, a1 * 0.65 + a2 * 0.35, mineral, crack);
     }
 
     fragment float4 bakedFragment(BakedOut in [[stage_in]],
@@ -1853,8 +1890,8 @@ public nonisolated enum DioramaBakedShader {
                     float3 earthCol  = mix(earthDark, earthHi, smoothstep(0.22, 0.78, hSoil));
                     earthCol = mix(earthCol, earthHi * 1.12, sPebble * 0.55) * (0.92 + 0.16 * sGrain);
 
-                    float3 sandCol = mix(float3(0.46, 0.39, 0.27), float3(0.72, 0.63, 0.46), smoothstep(0.20, 0.80, hSoil));
-                    sandCol = mix(sandCol, float3(0.84, 0.78, 0.64), sPebble * 0.45) * (0.93 + 0.14 * sGrain);
+                    float3 sandCol = mix(float3(0.50, 0.43, 0.31), float3(0.74, 0.66, 0.49), smoothstep(0.18, 0.82, hSoil));
+                    sandCol = mix(sandCol, float3(0.84, 0.78, 0.65), sPebble * 0.30) * (0.965 + 0.07 * sGrain);
                     soilAlb = mix(earthCol, sandCol, sandShare);
                 }
 
@@ -1940,24 +1977,50 @@ public nonisolated enum DioramaBakedShader {
                 }
             }
             albedo *= 1.0 - 0.4 * shoreWet;
+        } else if (!isBuildingFrag && !plainWhite && u.shadowColour.y > 0.5 && pattern == 10.0) {
+            // Band-limited realistic weathered Dar asphalt with mineral aggregate, subtle worn
+            // tire-track sheen, hairline tar-sealed cracks and smooth close-up PBR micro-normals.
+            float mpp = max(waterMpp, footprint * 0.7071);
+            float wMeso  = 1.0 - smoothstep(0.60, 2.60, mpp);
+            float wDet   = 1.0 - smoothstep(0.18, 0.68, mpp);
+            float wFine  = 1.0 - smoothstep(0.050, 0.19, mpp);
+            float wMicro = 1.0 - smoothstep(0.016, 0.065, mpp);
+            float eps = clamp(mpp * 0.85, 0.012, 0.26);
+            float4 a0 = zuriAsphaltEval(shoreP, wMeso, wDet, wFine, wMicro);
+            float au = zuriAsphaltEval(shoreP + float2(eps, 0.0), wMeso, wDet, wFine, wMicro).x;
+            float av = zuriAsphaltEval(shoreP + float2(0.0, eps), wMeso, wDet, wFine, wMicro).x;
+            // Macro sun-bleached warm grey vs darker fresh bitumen + subtle mineral quartz flecks
+            float3 darkBitumen = albedo * float3(0.84, 0.83, 0.85);
+            float3 wornGrey    = albedo * float3(1.10, 1.08, 1.05);
+            albedo = mix(darkBitumen, wornGrey, smoothstep(0.25, 0.78, a0.y));
+            albedo = mix(albedo, albedo * float3(1.24, 1.22, 1.18), a0.z * 0.42);
+            albedo *= 1.0 - 0.28 * a0.w; // hairline tar-sealed crack
+            float3 ab = float3((au - a0.x) / eps, (av - a0.x) / eps, 0.0);
+            float abLen = length(ab);
+            if (abLen > 0.85) ab *= 0.85 / abLen;
+            n = normalize(n - ab * 0.22);
+            // Worn tracks slightly smoother (0.72), coarse aggregate rougher (0.90)
+            terrainRough = mix(0.72, 0.90, smoothstep(0.30, 0.75, a0.x));
         } else if (!isBuildingFrag && !plainWhite && u.shadowColour.y > 0.5 && pattern == 27.0) {
-            // Band-limited compacted Tanzanian laterite dirt road with PBR normal perturbation
+            // Band-limited compacted Tanzanian laterite dirt road with smooth PBR micro-normals
             float mpp = max(waterMpp, footprint * 0.7071);
             float wMeso  = 1.0 - smoothstep(0.55, 2.40, mpp);
             float wDet   = 1.0 - smoothstep(0.16, 0.62, mpp);
             float wFine  = 1.0 - smoothstep(0.045, 0.17, mpp);
             float wMicro = 1.0 - smoothstep(0.014, 0.055, mpp);
-            float eps = clamp(mpp * 1.15, 0.022, 0.30);
+            float eps = clamp(mpp * 0.85, 0.012, 0.26);
             float3 d0 = zuriSoilSandEval(shoreP, 0.0, wMeso, wDet, wFine, wMicro);
             float du = zuriSoilSandEval(shoreP + float2(eps, 0.0), 0.0, wMeso, wDet, wFine, wMicro).x;
             float dv = zuriSoilSandEval(shoreP + float2(0.0, eps), 0.0, wMeso, wDet, wFine, wMicro).x;
             float3 packed = albedo * float3(0.84, 0.78, 0.72);
             float3 dusty  = albedo * float3(1.13, 1.09, 1.02);
             albedo = mix(packed, dusty, smoothstep(0.25, 0.78, d0.x));
-            albedo = mix(albedo, dusty * 1.10, d0.y * 0.45) * (0.93 + 0.14 * d0.z);
+            albedo = mix(albedo, dusty * 1.10, d0.y * 0.42) * (0.96 + 0.08 * d0.z);
             float3 db = float3((du - d0.x) / eps, (dv - d0.x) / eps, 0.0);
-            n = normalize(n - db * 0.28);
-            terrainRough = 0.92;
+            float dbLen = length(db);
+            if (dbLen > 0.85) db *= 0.85 / dbLen;
+            n = normalize(n - db * 0.24);
+            terrainRough = mix(0.84, 0.96, smoothstep(0.30, 0.78, d0.x));
         }
         float grimeRough = 0.0;
         if (detailed && !whitePart && kGrime > 0.0 && (in.shell > 0.5 || in.building > 0.5)) {
