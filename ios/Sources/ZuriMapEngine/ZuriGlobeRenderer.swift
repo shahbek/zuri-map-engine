@@ -291,7 +291,7 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
         let loadedDetail = ZuriTextures.load(device: device, name: "globe_detail", ext: "png", gray: false)
         let (loadedHeight, loadedChunkTop) = Self.buildGlobeHeight(device: device)
         let loadedTanzaniaHeight = Self.buildTanzaniaHeight(device: device)
-        let loadedTanzaniaDetail = ZuriTextures.loadImage(device: device, name: "tanzania_detail", mipmapped: true)
+        let loadedTanzaniaDetail = ZuriTextures.load(device: device, name: "tanzania_detail", ext: "png", gray: false)
         let loadedDarGlow = ZuriTextures.loadR16(device: device, name: "dar_glow") ?? Self.blackTexture(device: device)
         let relief = ZuriTerrain.dem(device: device)
         let loadedHasDEM = relief != nil
