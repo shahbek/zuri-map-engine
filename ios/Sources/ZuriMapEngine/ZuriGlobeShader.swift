@@ -26,6 +26,7 @@ nonisolated extension ZuriGlobeRenderer {
         float4 h3;
         float4 serviceArea;
         float4 areaBox;
+        float4 flags;
     };
 
     \(ZuriLightingMood.msl)
@@ -126,6 +127,7 @@ nonisolated extension ZuriGlobeRenderer {
                                 texture2d<float> heights, texture2d<float> tzHeights,
                                 sampler ls, float mip) {
         float hGlob = heights.sample(ls, wuv, level(mip)).r;
+        if (u.flags.x < 0.5) return hGlob;
         float tzZoomW = smoothstep(5.5, 8.0, u.camera.w);
         if (tzZoomW <= 0.0) return hGlob;
         float lat = 90.0 - wuv.y * 180.0;
@@ -603,8 +605,30 @@ nonisolated extension ZuriGlobeRenderer {
         o.local = p;
         o.delta = float2(dx, dy);
         o.patch = 1.5 + 0.5 * border;
+        // 8-step cast-shadow march across the sculpted Tanzania DEM so Kilimanjaro, Meru, Ngorongoro
+        // and Usambara cast real directional mountain shadows at z >= 6.5.
+        float tzShadow = 1.0;
+        if (u.flags.x > 0.5 && h0 > 0.002) {
+            float3 L = normalize(u.light.xyz);
+            float2 Lh = L.xy;
+            float flatLen = max(length(Lh), 1e-3);
+            float tanEl = max(L.z, 0.12) / flatLen;
+            float4 tw = u.tanzania;
+            float2 tuv0 = float2((lonDeg - tw.y) / (tw.w - tw.y), (tw.z - latDeg) / (tw.z - tw.x));
+            float cosLat = max(cos(lat), 0.1);
+            float d = 1400.0;
+            float tzLift = max(liftK, 8600.0) * 1.25;
+            for (int i = 0; i < 8; i++) {
+                float2 duv = float2((Lh.x / flatLen) * d / ((tw.w - tw.y) * 111320.0 * cosLat),
+                                    -(Lh.y / flatLen) * d / ((tw.z - tw.x) * 111132.0));
+                float hs = tzHeights.sample(ls, saturate(tuv0 + duv), level(d > 4500.0 ? 2.0 : 0.0)).r;
+                float beam = h0 * tzLift + d * tanEl;
+                tzShadow = min(tzShadow, smoothstep(-0.10 * d, 0.22 * d, beam - hs * tzLift));
+                d *= 1.55;
+            }
+        }
         o.slope = slope;
-        o.shade = float2(h0 * fade, 1.0);
+        o.shade = float2(h0 * fade, tzShadow);
         return o;
     }
 
@@ -710,6 +734,7 @@ nonisolated extension ZuriGlobeRenderer {
                                       texture2d<float> detail [[texture(4)]], texture2d<float> darGlow [[texture(5)]],
                                       texture2d<float> dem [[texture(6)]], texture2d<float> areaField [[texture(7)]],
                                       texture2d<float> tzHeights [[texture(8)]],
+                                      texture2d<float> tzDetail [[texture(9)]],
                                       constant ZuriStyle &style [[buffer(2)]],
                                       sampler s [[sampler(0)]]) {
         // Facing and distance come from the interpolated position (exact). Interpolated per vertex across
@@ -843,12 +868,12 @@ nonisolated extension ZuriGlobeRenderer {
                                                      min(lon - u.tanzania.y, u.tanzania.w - lon)));
         dry = mix(dry, min(dry, 0.58), tzPlainMask);
         float bw = max(fwidth(dry) * 2.0, 0.10);
-        albedo = float3(0.247, 0.541, 0.243);                                     // rainforest #3F8A3E
-        albedo = mix(albedo, float3(0.416, 0.682, 0.259), smoothstep(0.30 - bw, 0.30 + bw, dry)); // grass #6AAE42
-        albedo = mix(albedo, float3(0.639, 0.745, 0.322), smoothstep(0.47 - bw, 0.47 + bw, dry)); // savanna #A3BE52
-        albedo = mix(albedo, float3(0.851, 0.769, 0.447), smoothstep(0.62 - bw, 0.62 + bw, dry)); // dry grass #D9C472
-        albedo = mix(albedo, float3(0.941, 0.769, 0.486), smoothstep(0.76 - bw, 0.76 + bw, dry)); // golden sand #F0C47C
-        albedo = mix(albedo, float3(0.949, 0.718, 0.400), smoothstep(0.90 - bw, 0.90 + bw, dry)); // deep erg sand #F2B766
+        albedo = float3(0.14, 0.43, 0.17);                                        // deep emerald rainforest
+        albedo = mix(albedo, float3(0.27, 0.58, 0.20), smoothstep(0.28 - bw, 0.28 + bw, dry)); // lush tropical green
+        albedo = mix(albedo, float3(0.50, 0.66, 0.24), smoothstep(0.45 - bw, 0.45 + bw, dry)); // vibrant savanna
+        albedo = mix(albedo, float3(0.76, 0.68, 0.34), smoothstep(0.60 - bw, 0.60 + bw, dry)); // warm dry grass
+        albedo = mix(albedo, float3(0.89, 0.69, 0.38), smoothstep(0.75 - bw, 0.75 + bw, dry)); // golden sand
+        albedo = mix(albedo, float3(0.91, 0.62, 0.30), smoothstep(0.89 - bw, 0.89 + bw, dry)); // deep erg sand
 
         // The land's normal is the real one, from the extruded mesh (see zuriGlobeVertex): its slope at
         // full lift, scaled to the lift this zoom actually has. Inside Tanzania at zoom >= 5.5, upgrade
@@ -860,7 +885,10 @@ nonisolated extension ZuriGlobeRenderer {
         float tzZoomFrag = smoothstep(5.5, 7.8, zoom) * (1.0 - darWeight);
         float insideTzFrag = min(min(lat - u.tanzania.x, u.tanzania.z - lat),
                                  min(lon - u.tanzania.y, u.tanzania.w - lon));
-        tzDemW = smoothstep(0.0, 0.5, insideTzFrag) * tzZoomFrag;
+        tzDemW = smoothstep(0.0, 0.5, insideTzFrag) * tzZoomFrag * step(0.5, u.flags.x);
+        float tzFlow = 0.0;
+        float tzCanopy = 0.0;
+        float tzRockAO = 1.0;
         if (tzDemW > 0.001) {
             float2 tuv = float2((lon - u.tanzania.y) / (u.tanzania.w - u.tanzania.y),
                                 (u.tanzania.z - lat) / (u.tanzania.z - u.tanzania.x));
@@ -876,10 +904,23 @@ nonisolated extension ZuriGlobeRenderer {
             float tzNorthM = (u.tanzania.z - u.tanzania.x) * 111132.0 * tzTexel.y;
             float2 tzSlope = float2(-(hE - hW) * GLOBE_LIFT_REF / (2.0 * tzEastM),
                                     -(hN - hS) * GLOBE_LIFT_REF / (2.0 * tzNorthM));
-            float tzHollow = (hBroad - hC) * GLOBE_LIFT_REF / 35000.0;
+            float tzHollow = clamp((hBroad - hC) * GLOBE_LIFT_REF / 35000.0, -0.35, 0.35);
             slopeXY = mix(slopeXY, tzSlope, tzDemW);
             high = mix(high, hC, tzDemW);
             hollow = mix(hollow, tzHollow, tzDemW);
+            if (u.flags.y > 0.5) {
+                float3 det = sampleSmooth(tzDetail, s, saturate(tuv)).rgb;
+                tzFlow = det.r * tzDemW;
+                tzCanopy = det.g * tzDemW;
+                tzRockAO = mix(1.0, det.b, tzDemW);
+                // Grounded earthy Tanzania grassland, flow-carved forested gullies & montane treeline
+                albedo = mix(albedo, float3(0.38, 0.48, 0.23), tzDemW * 0.42 * (1.0 - smoothstep(0.16, 0.30, high)));
+                float flowBelt = smoothstep(0.28, 0.68, tzFlow) * (1.0 - smoothstep(0.36, 0.48, high));
+                albedo = mix(albedo, float3(0.11, 0.25, 0.13), flowBelt * 0.70);
+                albedo = mix(albedo, float3(0.12, 0.27, 0.14), smoothstep(0.22, 0.78, tzCanopy) * 0.76);
+                float moorBelt = smoothstep(0.31, 0.40, high) * (1.0 - smoothstep(0.45, 0.54, high)) * tzDemW;
+                albedo = mix(albedo, float3(0.36, 0.37, 0.25), moorBelt * 0.65);
+            }
         }
         // Keep physical mountain normals expressive at close zooms (use a readable relief gain so
         // real 1:1 mountain slopes ~20-40 deg sculpt cleanly in directional sunlight).
@@ -938,7 +979,7 @@ nonisolated extension ZuriGlobeRenderer {
             float hRS = mix(zuriGlobeTriRock(sp.xy - 0.14).x,
                             zuriGlobeTriRock(P * 0.0055 + float2(3.56, -8.24)).x, localW * 0.72);
             float rNdotL = clamp(0.92 + (hR - hRS) * 3.2, 0.42, 1.42);
-            float rAO = clamp(0.60 + 0.40 * hR - 0.42 * cR, 0.26, 1.0);
+            float rAO = clamp(0.60 + 0.40 * hR - 0.42 * cR, 0.26, 1.0) * (0.55 + 0.45 * tzRockAO);
             float3 rockDetailed = baseRock * (0.70 + 0.52 * hR) * rNdotL * rAO;
 
             // Multi-scale turf / montane foliage variation (crisp up to zoom 21.5)
