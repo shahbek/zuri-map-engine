@@ -348,6 +348,14 @@ public nonisolated final class ZuriRecipeTiles: @unchecked Sendable {
                 indexCount -= groundIndexCount - kept
                 groundIndexCount = kept
             }
+            let keptWater = Self.cullNarrowWaterways(indices: &indices, groundIndexCount: groundIndexCount,
+                                                     shellIndexCount: shellIndexCount, vertices: vertices,
+                                                     groundVertexCount: shellBase)
+            if keptWater < groundIndexCount {
+                DioramaProfiler.shared.note("[Recipe] \(tile.key): dropped \((groundIndexCount - keptWater) / 3) narrow drain/ditch/stream triangles")
+                indexCount -= groundIndexCount - keptWater
+                groundIndexCount = keptWater
+            }
         }
         let tCull = clock.lap()
 
@@ -663,6 +671,107 @@ public nonisolated final class ZuriRecipeTiles: @unchecked Sendable {
     /// 1 m lattice (cell centres inside a covering triangle); a grid triangle goes only when every
     /// lattice point of its box, grown by 1 m, is covered. Compacts the ground indices in place,
     /// moves the shell indices down behind them, and returns the new ground index count.
+    /// Drops narrow roadside water drains, ditches, and tiny streams (`pattern == 12`) while keeping
+    /// real rivers, canals, lakes, ponds, pools (`25`), and ocean (`26`). Groups `pattern == 12`
+    /// triangles into connected components by vertex index and drops any component whose maximum
+    /// `coast` (inward half-width to boundary) is under `2.1 m` (ditches <= 0.6 m, drains <= 0.8 m,
+    /// narrow streams <= 1.5 m; canals >= 3 m, rivers >= 6 m).
+    public static func cullNarrowWaterways(indices: inout Data, groundIndexCount: Int, shellIndexCount: Int,
+                                           vertices: Data, groundVertexCount: Int) -> Int {
+        guard groundIndexCount >= 3,
+              indices.count >= (groundIndexCount + shellIndexCount) * 4,
+              vertices.count >= groundVertexCount * DioramaBakedTile.vertexStride else { return groundIndexCount }
+        let stride = DioramaBakedTile.vertexStride
+        // coast is stored as UInt16 at byte offset 14: metres = (Float(raw) - 32768.0) * 0.1
+        // 2.1 m => raw threshold 32789.
+        let minKeepCoastRaw: UInt16 = 32789
+        var kept = groundIndexCount
+        vertices.withUnsafeBytes { (vraw: UnsafeRawBufferPointer) in
+            indices.withUnsafeMutableBytes { (iraw: UnsafeMutableRawBufferPointer) in
+                guard let vb = vraw.baseAddress,
+                      let ib = iraw.baseAddress?.assumingMemoryBound(to: UInt32.self) else { return }
+
+                // Pass 1: find all pattern == 12 triangles and build connected components over their vertices.
+                var waterTris: [Int] = []
+                var parent = [Int: Int]()
+                var maxCoast = [Int: UInt16]()
+
+                func find(_ x: Int) -> Int {
+                    var r = x
+                    while let p = parent[r], p != r { r = p }
+                    var cur = x
+                    while let p = parent[cur], p != r {
+                        parent[cur] = r
+                        cur = p
+                    }
+                    return r
+                }
+                func ensure(_ v: Int) {
+                    if parent[v] == nil {
+                        parent[v] = v
+                        maxCoast[v] = vb.loadUnaligned(fromByteOffset: v * stride + 14, as: UInt16.self)
+                    }
+                }
+                func unite(_ a: Int, _ b: Int) {
+                    let ra = find(a), rb = find(b)
+                    if ra != rb {
+                        parent[rb] = ra
+                        let ca = maxCoast[ra] ?? 0
+                        let cb = maxCoast[rb] ?? 0
+                        if cb > ca { maxCoast[ra] = cb }
+                    }
+                }
+
+                var t = 0
+                while t + 2 < groundIndexCount {
+                    let a = Int(ib[t]), b = Int(ib[t + 1]), c = Int(ib[t + 2])
+                    if a < groundVertexCount && b < groundVertexCount && c < groundVertexCount
+                        && vb.load(fromByteOffset: a * stride + 12, as: UInt8.self) == 12
+                        && vb.load(fromByteOffset: b * stride + 12, as: UInt8.self) == 12
+                        && vb.load(fromByteOffset: c * stride + 12, as: UInt8.self) == 12 {
+                        waterTris.append(t)
+                        ensure(a); ensure(b); ensure(c)
+                        unite(a, b); unite(b, c)
+                    }
+                    t += 3
+                }
+                guard !waterTris.isEmpty else { return }
+
+                // Pass 2: check if any water component is narrow (< 2.1 m half-width).
+                var dropSet = Set<Int>()
+                for tri in waterTris {
+                    let root = find(Int(ib[tri]))
+                    if (maxCoast[root] ?? 0) < minKeepCoastRaw {
+                        dropSet.insert(tri)
+                    }
+                }
+                guard !dropSet.isEmpty else { return }
+
+                // Pass 3: compact ground indices and shift shell indices down cleanly.
+                var write = 0
+                t = 0
+                while t + 2 < groundIndexCount {
+                    if !dropSet.contains(t) {
+                        if write != t {
+                            ib[write] = ib[t]
+                            ib[write + 1] = ib[t + 1]
+                            ib[write + 2] = ib[t + 2]
+                        }
+                        write += 3
+                    }
+                    t += 3
+                }
+                if write < groundIndexCount {
+                    if shellIndexCount > 0 {
+                        memmove(ib.advanced(by: write), ib.advanced(by: groundIndexCount), shellIndexCount * 4)
+                    }
+                    kept = write
+                }
+            }
+        }
+        return kept
+    }
+
     public static func cullSunkGround(indices: inout Data, groundIndexCount: Int, shellIndexCount: Int, vertices: Data,
                                groundVertexCount: Int, heights: [Float], heightSize: Int, halfX: Float, halfY: Float) -> Int {
         guard heightSize >= 2, halfX > 0, halfY > 0, groundIndexCount >= 3,
