@@ -87,6 +87,8 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
     /// The world's real elevation (`globe_height.zr16`, 0...1, sea exactly 0), mip-mapped: the globe
     /// mesh is pushed out by it and shaded from it.
     private var globeHeight: MTLTexture?
+    /// High-resolution country-wide Tanzania DEM (`tanzania_height.zr16`, 2048x2048, ~650 m/texel).
+    private var tanzaniaHeight: MTLTexture?
     /// The highest ground (0...1) in each chunk, for the in-view test.
     private var chunkTop = [Float](repeating: 0, count: 512)
     /// Empties the depth buffer after the raised globe, so the rest of the frame draws as before.
@@ -279,6 +281,7 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
         let loadedBiome = ZuriTextures.load(device: device, name: "globe_biome", ext: "png", gray: false)
         let loadedDetail = ZuriTextures.load(device: device, name: "globe_detail", ext: "png", gray: false)
         let (loadedHeight, loadedChunkTop) = Self.buildGlobeHeight(device: device)
+        let loadedTanzaniaHeight = Self.buildTanzaniaHeight(device: device)
         let loadedDarGlow = ZuriTextures.loadR16(device: device, name: "dar_glow") ?? Self.blackTexture(device: device)
         let relief = ZuriTerrain.dem(device: device)
         let loadedHasDEM = relief != nil
@@ -332,6 +335,7 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
             biome = loadedBiome
             detail = loadedDetail
             globeHeight = loadedHeight
+            tanzaniaHeight = loadedTanzaniaHeight
             chunkTop = loadedChunkTop
             darGlow = loadedDarGlow
             hasDEM = loadedHasDEM
@@ -416,10 +420,24 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
         return (texture, tops)
     }
 
+    /// High-resolution Tanzania elevation texture (`tanzania_height.zr16`, 2048x2048, ~650 m/texel).
+    private static func buildTanzaniaHeight(device: MTLDevice) -> MTLTexture? {
+        guard let grid = ZuriTextures.decodeR16(name: "tanzania_height") else { return nil }
+        let width = grid.width, height = grid.height
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Unorm, width: width, height: height, mipmapped: true)
+        descriptor.usage = .shaderRead
+        guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
+        texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0, withBytes: grid.values, bytesPerRow: width * 2)
+        ZuriTextures.generateMipmaps(device: device, texture: texture)
+        return texture
+    }
+
     /// Metres of lift for the highest ground at this zoom (the shader's `globeLiftScale`).
+    /// Tapers smoothly from orbital exaggeration down to true real-world height (8600 m = TOP_METRES)
+    /// so Kilimanjaro, Meru, Ngorongoro and Tanzania's highlands stay in true 3D at close zooms.
     private static func liftScale(zoom: Double) -> Double {
-        let f = min(max((zoom - 6.5) / 2, 0), 1)
-        return 330_000 * exp2(-max(zoom - 3, 0) * 0.6) * (1 - f * f * (3 - 2 * f))
+        let orbital = 330_000 * exp2(-max(zoom - 3, 0) * 0.6)
+        return max(orbital, 8600.0)
     }
 
     /// The chunks to draw finely (in view and facing the camera) and coarsely (all the rest, as a
@@ -791,6 +809,7 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
                 biome: biome,
                 detail: detail,
                 globeHeight: globeHeight,
+                tanzaniaHeight: tanzaniaHeight,
                 darGlow: darGlow,
                 dem: dem,
                 hasDEM: hasDEM,
@@ -907,7 +926,7 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
         encoder.setFragmentBytes(&u, length: MemoryLayout<ZuriGlobeUniforms>.stride, index: 0)
 
         encoder.setRenderPipelineState(globePipeline)
-        bindLift(encoder, land: land, globeHeight: snap.globeHeight)
+        bindLift(encoder, land: land, globeHeight: snap.globeHeight, tanzaniaHeight: snap.tanzaniaHeight)
         encoder.setFragmentTexture(land, index: 0)
         encoder.setFragmentTexture(snap.tanzania ?? land, index: 1)
         encoder.setFragmentTexture(snap.darCoast ?? land, index: 2)
@@ -986,7 +1005,7 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
             }
         }
         if showTrees || showClouds {
-            bindLift(encoder, land: land, globeHeight: snap.globeHeight)
+            bindLift(encoder, land: land, globeHeight: snap.globeHeight, tanzaniaHeight: snap.tanzaniaHeight)
             if let shadowClearPipeline, let shadowResolvePipeline {
                 encoder.setDepthStencilState(noDepth)
                 encoder.setRenderPipelineState(shadowClearPipeline)
@@ -1021,10 +1040,11 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
     }
 
     /// The ground-lift inputs (`globeLift`) for vertex functions: land at 0, the world's elevation at
-    /// 1, the sampler.
-    private func bindLift(_ encoder: MTLRenderCommandEncoder, land: MTLTexture, globeHeight: MTLTexture?) {
+    /// 1, high-res Tanzania DEM at 2, and the sampler.
+    private func bindLift(_ encoder: MTLRenderCommandEncoder, land: MTLTexture, globeHeight: MTLTexture?, tanzaniaHeight: MTLTexture? = nil) {
         encoder.setVertexTexture(land, index: 0)
         encoder.setVertexTexture(globeHeight ?? land, index: 1)
+        encoder.setVertexTexture(tanzaniaHeight ?? globeHeight ?? land, index: 2)
         encoder.setVertexSamplerState(sampler, index: 0)
     }
 

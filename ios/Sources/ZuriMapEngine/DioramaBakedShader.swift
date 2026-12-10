@@ -821,34 +821,8 @@ public nonisolated enum DioramaBakedShader {
             N = normalize(N + float3((h0 - hx) * 1.6, (h0 - hy) * 1.6, 0.0));
             a *= (0.95 + 0.1 * bakedSoftFbm(p.xy * 0.22)) * (0.97 + 0.06 * bakedSoft(p.xy * 2.3)); break; }
         case 10: {
-            // Weathered Dar asphalt at diorama scale. Broad age tone (greyer, sun-bleached spans and
-            // darker newer ones), dark machine-laid repair patches with a tar-sealed seam, oil and
-            // tyre staining, hairline cracks in older stretches, and a speckle of pale aggregate in
-            // dark binder with a fine bump. Each layer fades by the pixel's ground footprint (`mpp`),
-            // finest first, to its own mean, so the road never shimmers and keeps its tone far off.
-            float2 q = p.xy;
-            float age = bakedSoftFbm(q * 0.035 + 11.0);
-            // 2026-11-20: no repair patches; they read as dark blotches across the carriageway and
-            // their hard rim aliased. One even surface, so road and bridge deck asphalt match.
-            float tone = mix(0.96, 1.03, age);
-            float rep = 0.0;
-            float stain = smoothstep(0.52, 0.8, bakedSoftFbm(q * 0.16 + 7.0)) * (1.0 - rep);
-            tone *= 1.0 - 0.1 * stain;
-            float cf = bakedSoftFbm(q * 0.32 + 57.0);
-            float crackAt = smoothstep(0.58, 0.68, age) * (1.0 - rep);
-            float crack = (1.0 - smoothstep(0.0025, 0.007, abs(cf - 0.5))) * crackAt * (1.0 - smoothstep(0.05, 0.14, mpp));
-            tone *= 1.0 - 0.3 * crack;
-            float fine = 1.0 - smoothstep(0.025, 0.09, mpp);
-            float2 g = q / 0.07;
-            float hs = bakedHash(floor(g));
-            float stone = smoothstep(0.82, 0.92, hs), binder = 1.0 - smoothstep(0.0, 0.18, hs);
-            float speck = 1.0 + (0.16 * stone - 0.07 * binder) * (1.0 - 0.5 * rep);
-            tone *= mix(1.0 + 0.16 * 0.13 - 0.07 * 0.18, speck, fine);
-            tone *= mix(1.0, 0.97 + 0.06 * bakedNoise(q * 1.7), 1.0 - smoothstep(0.15, 0.5, mpp));
-            a *= tone;
-            float bx = bakedNoise(g * 0.5 + float2(0.5, 0.0)) - bakedNoise(g * 0.5);
-            float by = bakedNoise(g * 0.5 + float2(0.0, 0.5)) - bakedNoise(g * 0.5);
-            N = normalize(N + float3(bx, by, 0.0) * 0.18 * fine * (1.0 - 0.6 * rep));
+            // 2026-12-10: Handled in the unified band-limited PBR asphalt pass below (zuriAsphaltEval)
+            // so roads have smooth mineral aggregate and micro-normals with zero square-pixel noise.
             break; }
         case 11: a *= fmod(floor(p.x / 5.0) + floor(p.y / 5.0) + 1000.0, 2.0) > 0.5 ? 1.05 : 0.95; break;
         case 13: {
@@ -1525,10 +1499,10 @@ public nonisolated enum DioramaBakedShader {
         return float4(in.colour * falloff * saturate(dot(N, L * rsqrt(max(d2, 1e-6)))), 0.0);
     }
 
-    // Band-limited 5-scale isotropic ridged 3D rock (exact verify_area.py method — rotated octaves
-    // break axis grids, ZERO horizontal strata stripes, ZERO Voronoi grids, zero aliasing at distance)
+    // Band-limited 5-scale fractured limestone / basalt rock (high-precision micro-detail,
+    // crisp rock facets, horizontal bedding joints, and crevice pockets for trapped dirt)
     static inline float3 zuriRockEval(float2 uv, float wMeso, float wDet, float wFine, float wMicro) {
-        float2 u1 = uv * 0.22;
+        float2 u1 = uv * 0.24;
         float n1 = bakedSoft(u1);
         float r1 = 1.0 - abs(n1 * 2.0 - 1.0);
 
@@ -1541,31 +1515,31 @@ public nonisolated enum DioramaBakedShader {
 
         float r3 = 0.52;
         if (wDet > 0.005) {
-            float2 u3 = float2(0.36 * u1.x - 0.93 * u1.y, 0.93 * u1.x + 0.36 * u1.y) * 5.6 + float2(-31.1, 23.4);
-            float n3 = bakedSoft(u3);
+            float n3 = bakedSoftHP(uv, 2.0, float2(-31.1, 23.4));
             r3 = 1.0 - abs(n3 * 2.0 - 1.0);
         }
 
         float n4 = 0.5;
         if (wFine > 0.005) {
-            float2 u4 = float2(-0.6 * u1.x - 0.8 * u1.y, 0.8 * u1.x - 0.6 * u1.y) * 13.8 + float2(7.1, -5.9);
-            n4 = bakedSoft(u4);
+            n4 = bakedSoftHP(uv, 6.0, float2(7.1, -5.9));
         }
 
         float n5 = 0.5;
         if (wMicro > 0.005) {
-            float2 u5 = float2(0.8 * u1.x + 0.6 * u1.y, -0.6 * u1.x + 0.8 * u1.y) * 29.0 + float2(-9.3, 14.2);
-            n5 = bakedSoft(u5);
+            n5 = bakedSoftHP(uv, 15.0, float2(-9.3, 14.2));
         }
 
-        float h = r1 * 0.42
-                + mix(0.55, r2, wMeso) * 0.30
-                + mix(0.52, r3, wDet)  * 0.18
+        // Subtle weathered limestone bedding ledges along the vertical coordinate (uv.y)
+        float strata = 0.5 + 0.5 * sin(uv.y * 2.8 + n1 * 3.2 + r2 * 1.4);
+        float h = r1 * 0.36
+                + mix(0.55, r2, wMeso) * 0.28
+                + mix(0.52, r3, wDet)  * 0.16
+                + strata * 0.10
                 + mix(0.50, n4, wFine) * 0.06
                 + mix(0.50, n5, wMicro) * 0.04;
 
         float minR = min(r1, mix(1.0, r2, wMeso));
-        float crack = pow(saturate((0.19 - minR) / 0.19), 1.6);
+        float crack = pow(saturate((0.24 - minR) / 0.24), 1.45);
         return float3(h, crack, n5);
     }
 
@@ -1821,9 +1795,19 @@ public nonisolated enum DioramaBakedShader {
                 aw /= max(aw.x + aw.y + aw.z, 1e-5);
 
                 float greenRatio = albedo.g / max(albedo.r, 1e-4);
-                float grassSignal = smoothstep(1.04, 1.36, greenRatio) * smoothstep(0.018, 0.065, albedo.g);
-                float steep = smoothstep(0.84, 0.56, geometric.z);
-                float rockShare = cliffRock ? 1.0 : smoothstep(0.20, 0.72, steep);
+                float lushPark = smoothstep(1.30, 1.55, greenRatio) * smoothstep(0.03, 0.08, albedo.g);
+                float baseGreen = smoothstep(1.04, 1.36, greenRatio) * smoothstep(0.018, 0.065, albedo.g);
+                // Real Dar es Salaam satellite ground cover: break up generic urban green with
+                // organic sun-baked laterite dirt, dusty sandy earth, and dry clearings while
+                // keeping mapped parks/lawns/golf lush green.
+                float darMacro = bakedSoft(shoreP * 0.009 + float2(3.7, -8.2));
+                float darMeso  = bakedSoft(shoreP * 0.038 + float2(-11.4, 6.1));
+                float darPatch = darMacro * 0.62 + darMeso * 0.38;
+                float urbanGrass = baseGreen * smoothstep(0.40, 0.68, darPatch);
+                float grassSignal = max(lushPark, urbanGrass);
+                // Kick in triplanar rock earlier on slopes so steep/sloped ground never stretches or blurs
+                float steep = smoothstep(0.90, 0.62, geometric.z);
+                float rockShare = cliffRock ? 1.0 : smoothstep(0.14, 0.62, steep);
                 float gentleSlope = smoothstep(0.72, 0.90, geometric.z);
                 float sandShare = cliffRock ? 0.0 : (1.0 - smoothstep(0.35, 1.15, z)) * nearSea * gentleSlope * (1.0 - grassSignal * 0.6);
 
@@ -1859,17 +1843,23 @@ public nonisolated enum DioramaBakedShader {
                     }
                     hRock = rSum.x; rCrack = rSum.y; rGrain = rSum.z;
 
+                    // Distinct weathered East African coral limestone (pale chalky bone-grey & cool
+                    // weathered stone, never golden sand) + warm laterite dirt tucked into crevices.
                     float coastalRock = max(nearSea, cliffRock ? 1.0 : 0.0);
-                    float3 rDark = mix(float3(0.0331, 0.0331, 0.0369), float3(0.0953, 0.0685, 0.0437), coastalRock);
-                    float3 rMid  = mix(float3(0.1195, 0.1070, 0.0953), float3(0.2961, 0.2346, 0.1559), coastalRock);
-                    float3 rHi   = mix(float3(0.2747, 0.2423, 0.2051), float3(0.5711, 0.4793, 0.3419), coastalRock);
+                    float3 rDark = mix(float3(0.036, 0.036, 0.040), float3(0.088, 0.084, 0.078), coastalRock);
+                    float3 rMid  = mix(float3(0.125, 0.120, 0.114), float3(0.265, 0.255, 0.232), coastalRock);
+                    float3 rHi   = mix(float3(0.285, 0.275, 0.258), float3(0.510, 0.492, 0.452), coastalRock);
                     rockAlb = mix(rDark, rMid, hRock);
-                    rockAlb = mix(rockAlb, rHi, saturate((hRock - 0.64) * 2.8) * 0.58);
+                    rockAlb = mix(rockAlb, rHi, saturate((hRock - 0.58) * 2.6) * 0.65);
+                    // Trapped red-brown laterite dirt in rock cracks and upward-facing ledges
+                    float dirtPocket = saturate(rCrack * 0.75 + smoothstep(0.25, 0.65, geometric.z) * (1.0 - hRock) * 0.65);
+                    float3 creviceDirt = float3(0.145, 0.095, 0.058);
+                    rockAlb = mix(rockAlb, creviceDirt, dirtPocket * 0.58);
                     float tideBand = (1.0 - smoothstep(0.10, 1.25, z)) * coastalRock;
-                    rockAlb = mix(rockAlb, rockAlb * float3(0.58, 0.58, 0.48), tideBand * 0.48);
-                    float rockCrevAO = clamp(0.60 + 0.40 * hRock - 0.44 * rCrack, 0.24, 1.0);
-                    float rockMicroAmb = clamp(0.97 - dot(rockBump, u.sun.xyz) * 0.14, 0.80, 1.18);
-                    rockAlb *= (0.88 + 0.24 * rGrain) * rockCrevAO * rockMicroAmb;
+                    rockAlb = mix(rockAlb, rockAlb * float3(0.52, 0.54, 0.48), tideBand * 0.55);
+                    float rockCrevAO = clamp(0.54 + 0.46 * hRock - 0.48 * rCrack, 0.20, 1.0);
+                    float rockMicroAmb = clamp(0.97 - dot(rockBump, u.sun.xyz) * 0.16, 0.78, 1.20);
+                    rockAlb *= (0.90 + 0.20 * rGrain) * rockCrevAO * rockMicroAmb;
                 }
 
                 // 2) Compacted Laterite Earth OR Coastal Coral Sand
@@ -1884,11 +1874,17 @@ public nonisolated enum DioramaBakedShader {
                     hSoil = s0.x; sPebble = s0.y; sGrain = s0.z;
                     soilBump = float3((su - hSoil) / eps, (sv - hSoil) / eps, 0.0);
 
-                    float3 earthBase = grassSignal > 0.35 ? float3(0.245, 0.175, 0.105) : albedo;
-                    float3 earthDark = earthBase * float3(0.72, 0.67, 0.62);
+                    // Mix sun-baked Tanzanian red-ochre laterite dirt & dusty pale-sandy earth
+                    // across urban/peri-urban Dar clearings
+                    float dustMix = smoothstep(0.28, 0.72, bakedSoft(shoreP * 0.015 + float2(-6.1, 14.3)));
+                    float3 lateriteSoil = float3(0.255, 0.162, 0.096);
+                    float3 dustyEarth   = float3(0.355, 0.298, 0.215);
+                    float3 darEarth     = mix(lateriteSoil, dustyEarth, dustMix);
+                    float3 earthBase    = baseGreen > 0.25 ? darEarth : albedo;
+                    float3 earthDark = earthBase * float3(0.74, 0.69, 0.64);
                     float3 earthHi   = earthBase * float3(1.16, 1.13, 1.06);
                     float3 earthCol  = mix(earthDark, earthHi, smoothstep(0.22, 0.78, hSoil));
-                    earthCol = mix(earthCol, earthHi * 1.12, sPebble * 0.55) * (0.92 + 0.16 * sGrain);
+                    earthCol = mix(earthCol, earthHi * 1.10, sPebble * 0.48) * (0.95 + 0.10 * sGrain);
 
                     float3 sandCol = mix(float3(0.50, 0.43, 0.31), float3(0.74, 0.66, 0.49), smoothstep(0.18, 0.82, hSoil));
                     sandCol = mix(sandCol, float3(0.84, 0.78, 0.65), sPebble * 0.30) * (0.965 + 0.07 * sGrain);

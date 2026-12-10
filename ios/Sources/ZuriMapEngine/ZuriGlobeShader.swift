@@ -111,11 +111,33 @@ nonisolated extension ZuriGlobeRenderer {
     constant float GLOBE_LIFT_REF = 330000.0;   // metres at the top of the world, seen from orbit
     constant float GLOBE_TEXEL_M = 9784.0;      // one height texel north to south, metres
 
-    // Metres of lift for the highest ground at this zoom: full from orbit, lower as the camera comes
-    // down (so mountains stay in proportion to the view), gone by zoom 8.5 where the city's own
-    // ground takes over.
+    // Metres of lift for the highest ground at this zoom: full from orbit, tapering smoothly down
+    // to true real-world height (8600 m = TOP_METRES) so Tanzania's mountains (Kilimanjaro, Meru,
+    // Ngorongoro, Usambara) stay in crisp 3D relief even when zoomed all the way in.
     float globeLiftScale(float zoom) {
-        return GLOBE_LIFT_REF * exp2(-max(zoom - 3.0, 0.0) * 0.6) * (1.0 - smoothstep(6.5, 8.5, zoom));
+        return max(GLOBE_LIFT_REF * exp2(-max(zoom - 3.0, 0.0) * 0.6), 8600.0);
+    }
+
+    // Samples the global DEM outside Tanzania and blends smoothly into the high-resolution
+    // country-wide Tanzania DEM (`tanzania_height.zr16`, ~650 m/texel) inside `u.tanzania`.
+    float sampleGlobeOrTzHeight(float2 wuv, constant GlobeUniforms &u,
+                                texture2d<float> heights, texture2d<float> tzHeights,
+                                sampler ls, float mip) {
+        float hGlob = heights.sample(ls, wuv, level(mip)).r;
+        float lat = 90.0 - wuv.y * 180.0;
+        float lon = wuv.x * 360.0 - 180.0;
+        float4 tw = u.tanzania; // x=south, y=west, z=north, w=east
+        float insideLat = min(lat - tw.x, tw.z - lat);
+        float insideLon = min(lon - tw.y, tw.w - lon);
+        float inside = min(insideLat, insideLon);
+        if (inside > 0.0) {
+            float2 tuv = float2((lon - tw.y) / (tw.w - tw.y), (tw.z - lat) / (tw.z - tw.x));
+            float tzMip = max(mip - 2.0, 0.0);
+            float hTz = tzHeights.sample(ls, saturate(tuv), level(tzMip)).r;
+            float w = smoothstep(0.0, 0.4, inside);
+            return mix(hGlob, hTz, w);
+        }
+        return hGlob;
     }
 
     // The lift eases down to the Dar patch's own ground while that patch is drawn.
@@ -426,6 +448,7 @@ nonisolated extension ZuriGlobeRenderer {
                                     constant GlobeUniforms &u [[buffer(1)]],
                                     constant float4 &tier [[buffer(2)]],
                                     texture2d<float> land [[texture(0)]], texture2d<float> heights [[texture(1)]],
+                                    texture2d<float> tzHeights [[texture(2)]],
                                     sampler ls [[sampler(0)]]) {
         uint cells = uint(tier.x);
         uint chunk = chunks[iid];
@@ -457,7 +480,7 @@ nonisolated extension ZuriGlobeRenderer {
         float2 shade = float2(0.0, 1.0);
         if (liftK > 0.0) {
             float mip = tier.y;
-            float h0 = heights.sample(ls, wuv, level(mip)).r;
+            float h0 = sampleGlobeOrTzHeight(wuv, u, heights, tzHeights, ls, mip);
             // The surroundings' mean height (about six cells wide): higher than here in a valley.
             float hWide = heights.sample(ls, wuv, level(mip + 2.6)).r;
             // Open sea (nothing here, nothing near): flat, lit, no more reads.
@@ -465,10 +488,10 @@ nonisolated extension ZuriGlobeRenderer {
                 float fade = globeDarFade(wuv, u);
                 // The true normal of the lifted surface: heights one cell east, west, north and south.
                 float2 cell = float2(1.0 / across, 1.0 / down);
-                float hE = heights.sample(ls, wuv + float2(cell.x, 0.0), level(mip)).r;
-                float hW = heights.sample(ls, wuv - float2(cell.x, 0.0), level(mip)).r;
-                float hN = heights.sample(ls, wuv - float2(0.0, cell.y), level(mip)).r;
-                float hS = heights.sample(ls, wuv + float2(0.0, cell.y), level(mip)).r;
+                float hE = sampleGlobeOrTzHeight(wuv + float2(cell.x, 0.0), u, heights, tzHeights, ls, mip);
+                float hW = sampleGlobeOrTzHeight(wuv - float2(cell.x, 0.0), u, heights, tzHeights, ls, mip);
+                float hN = sampleGlobeOrTzHeight(wuv - float2(0.0, cell.y), u, heights, tzHeights, ls, mip);
+                float hS = sampleGlobeOrTzHeight(wuv + float2(0.0, cell.y), u, heights, tzHeights, ls, mip);
                 float eastM = 2.0 * PI_F * R * max(cos(lat), 0.02);   // metres per unit of world u
                 float northM = PI_F * R;                              // metres per unit of world v
                 slope = float3(-(hE - hW) * GLOBE_LIFT_REF / (2.0 * cell.x * eastM),
