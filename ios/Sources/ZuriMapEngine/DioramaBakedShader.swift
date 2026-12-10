@@ -1510,28 +1510,121 @@ public nonisolated enum DioramaBakedShader {
         return float4(in.colour * falloff * saturate(dot(N, L * rsqrt(max(d2, 1e-6)))), 0.0);
     }
 
-    // Isotropic 5-octave ridged rock fractures + crevice mask + mineral grain (triplanar plane eval)
-    static inline float3 zuriTriRockPlane(float2 uv) {
-        float n1 = bakedSoft(uv);
-        float n2 = bakedSoft(uv * 2.4 + float2(17.3, -11.7));
-        float n3 = bakedSoft(uv * 5.8 + float2(-31.1, 23.4));
-        float n4 = bakedSoft(uv * 14.5 + float2(7.1, -5.9));
-        float n5 = bakedSoft(uv * 31.0 + float2(-9.3, 14.2));
+    // Band-limited 5-scale isotropic ridged 3D rock (exact verify_area.py method — rotated octaves
+    // break axis grids, ZERO horizontal strata stripes, ZERO Voronoi grids, zero aliasing at distance)
+    static inline float3 zuriRockEval(float2 uv, float wMeso, float wDet, float wFine, float wMicro) {
+        float2 u1 = uv * 0.22;
+        float n1 = bakedSoft(u1);
         float r1 = 1.0 - abs(n1 * 2.0 - 1.0);
-        float r2 = 1.0 - abs(n2 * 2.0 - 1.0);
-        float r3 = 1.0 - abs(n3 * 2.0 - 1.0);
-        float h = r1 * 0.42 + r2 * 0.30 + r3 * 0.18 + n4 * 0.06 + n5 * 0.04;
-        float crack = pow(saturate((0.18 - min(r1, r2)) / 0.18), 1.6);
+
+        float r2 = 0.55;
+        if (wMeso > 0.005) {
+            float2 u2 = float2(0.8 * u1.x - 0.6 * u1.y, 0.6 * u1.x + 0.8 * u1.y) * 2.35 + float2(17.3, -11.7);
+            float n2 = bakedSoft(u2);
+            r2 = 1.0 - abs(n2 * 2.0 - 1.0);
+        }
+
+        float r3 = 0.52;
+        if (wDet > 0.005) {
+            float2 u3 = float2(0.36 * u1.x - 0.93 * u1.y, 0.93 * u1.x + 0.36 * u1.y) * 5.6 + float2(-31.1, 23.4);
+            float n3 = bakedSoft(u3);
+            r3 = 1.0 - abs(n3 * 2.0 - 1.0);
+        }
+
+        float n4 = 0.5;
+        if (wFine > 0.005) {
+            float2 u4 = float2(-0.6 * u1.x - 0.8 * u1.y, 0.8 * u1.x - 0.6 * u1.y) * 13.8 + float2(7.1, -5.9);
+            n4 = bakedSoft(u4);
+        }
+
+        float n5 = 0.5;
+        if (wMicro > 0.005) {
+            float2 u5 = float2(0.8 * u1.x + 0.6 * u1.y, -0.6 * u1.x + 0.8 * u1.y) * 29.0 + float2(-9.3, 14.2);
+            n5 = bakedSoft(u5);
+        }
+
+        float h = r1 * 0.42
+                + mix(0.55, r2, wMeso) * 0.30
+                + mix(0.52, r3, wDet)  * 0.18
+                + mix(0.50, n4, wFine) * 0.06
+                + mix(0.50, n5, wMicro) * 0.04;
+
+        float minR = min(r1, mix(1.0, r2, wMeso));
+        float crack = pow(saturate((0.19 - minR) / 0.19), 1.6);
         return float3(h, crack, n5);
     }
 
-    // Pillowy 3D sculpted turf cushions (triplanar plane eval, zero grass strands)
-    static inline float zuriTriTurfPlane(float2 uv) {
-        float g1 = bakedSoft(uv + float2(4.1, 9.7));
-        float g2 = bakedSoft(uv * 2.3 + float2(-13.2, 21.5));
-        float g3 = bakedSoft(uv * 5.6 + float2(27.4, -19.1));
-        float g4 = bakedSoft(uv * 12.8 + float2(-6.3, 8.9));
-        return sqrt(saturate(g1)) * 0.44 + sqrt(saturate(g2)) * 0.32 + g3 * 0.16 + g4 * 0.08;
+    // Band-limited 5-scale sculpted pillowy 3D turf (exact verify_area.py _turf_height — rotated
+    // octaves, crisp mossy cushions, ZERO grass strands)
+    static inline float3 zuriTurfEval(float2 uv, float wMeso, float wDet, float wFine, float wMicro) {
+        float2 u1 = uv * 0.30;
+        float g1 = bakedSoft(u1 + float2(4.1, 9.7));
+        float g2 = 0.55;
+        if (wMeso > 0.005) {
+            float2 u2 = float2(0.8 * u1.x - 0.6 * u1.y, 0.6 * u1.x + 0.8 * u1.y) * 2.3 + float2(-13.2, 21.5);
+            g2 = bakedSoft(u2);
+        }
+        float g3 = 0.50;
+        if (wDet > 0.005) {
+            float2 u3 = float2(0.36 * u1.x - 0.93 * u1.y, 0.93 * u1.x + 0.36 * u1.y) * 5.6 + float2(27.4, -19.1);
+            g3 = bakedSoft(u3);
+        }
+        float g4 = 0.50;
+        if (wFine > 0.005) {
+            float2 u4 = float2(-0.6 * u1.x - 0.8 * u1.y, 0.8 * u1.x - 0.6 * u1.y) * 12.8 + float2(-6.3, 8.9);
+            g4 = bakedSoft(u4);
+        }
+        float g5 = 0.50;
+        if (wMicro > 0.005) {
+            float2 u5 = float2(0.8 * u1.x + 0.6 * u1.y, -0.6 * u1.x + 0.8 * u1.y) * 26.0 + float2(11.2, -8.4);
+            g5 = bakedSoft(u5);
+        }
+        float h = sqrt(saturate(g1)) * 0.42
+                + mix(0.70, sqrt(saturate(g2)), wMeso) * 0.31
+                + mix(0.50, g3, wDet) * 0.16
+                + mix(0.50, g4, wFine) * 0.07
+                + mix(0.50, g5, wMicro) * 0.04;
+        float tone = g1 * 0.55 + mix(0.55, g2, wMeso) * 0.30 + mix(0.50, g3, wDet) * 0.15;
+        return float3(h, tone, g5);
+    }
+
+    // Band-limited 5-scale compacted bare earth / laterite soil & coastal coral beach sand
+    static inline float3 zuriSoilSandEval(float2 uv, float isSand, float wMeso, float wDet, float wFine, float wMicro) {
+        float m1 = bakedSoft(uv * 0.18 + float2(-5.3, 12.4));
+        float2 p2 = float2(0.8 * uv.x - 0.6 * uv.y, 0.6 * uv.x + 0.8 * uv.y) * 0.68 + float2(9.1, -14.8);
+        float m2 = bakedSoft(p2);
+
+        float m3 = 0.5;
+        if (wDet > 0.005) {
+            if (isSand > 0.5) {
+                float phase = (uv.x * 0.72 + uv.y * 0.69) * 11.2 + m1 * 5.2 + m2 * 2.1;
+                m3 = mix(0.5 + 0.5 * sin(phase), bakedSoft(uv * 1.9 + float2(3.2, -7.1)), 0.35);
+            } else {
+                float n3 = bakedSoft(uv * 1.85 + float2(11.3, -8.7));
+                m3 = 1.0 - abs(n3 * 2.0 - 1.0) * 0.55;
+            }
+        }
+
+        float pebble = 0.0, m4 = 0.5;
+        if (wFine > 0.005) {
+            float2 p4 = float2(0.8 * uv.x - 0.6 * uv.y, 0.6 * uv.x + 0.8 * uv.y) * 5.8 + float2(-17.3, 6.4);
+            m4 = bakedSoft(p4);
+            float pv = bakedSoft(p4 * 1.63 + float2(23.1, -15.9));
+            pebble = smoothstep(0.74, 0.92, pv) * mix(1.0, 0.45, isSand);
+        }
+
+        float g5 = 0.5;
+        if (wMicro > 0.005) {
+            float2 p5 = float2(0.6 * uv.x + 0.8 * uv.y, -0.8 * uv.x + 0.6 * uv.y) * 21.0 + float2(5.1, -18.4);
+            g5 = bakedSoft(p5);
+        }
+
+        float h = m1 * 0.26
+                + mix(0.5, m2, wMeso) * 0.24
+                + mix(0.5, m3, wDet)  * 0.22
+                + mix(0.5, m4 + pebble * 0.45, wFine) * 0.18
+                + mix(0.5, g5, wMicro) * 0.10;
+        return float3(h, pebble * wFine, g5);
     }
 
     fragment float4 bakedFragment(BakedOut in [[stage_in]],
@@ -1588,8 +1681,8 @@ public nonisolated enum DioramaBakedShader {
             float warpW = smoothstep(0.0, 6.0, edgeDist);
             float2 cuv = duv;
             if (warpW > 0.0) {
-                float2 warp = ((float2(bakedSoftFbm(cityQ * 0.19), bakedSoftFbm(cityQ * 0.19 + float2(17.3, 5.1))) - 0.5) * 4.0
-                             + (float2(bakedSoft(cityQ * 0.9), bakedSoft(cityQ * 0.9 + 9.4)) - 0.5) * 0.7) * warpW;
+                float2 warp = ((float2(bakedSoftFbm(cityQ * 0.22), bakedSoftFbm(cityQ * 0.22 + float2(17.3, 5.1))) - 0.5) * 1.35
+                             + (float2(bakedSoft(cityQ * 1.1), bakedSoft(cityQ * 1.1 + 9.4)) - 0.5) * 0.25) * warpW;
                 cuv += float2(warp.x / u.tile.x * 0.5, -warp.y / u.tile.y * 0.5);
             }
             constexpr sampler gs(filter::linear, mip_filter::linear, address::clamp_to_edge);
@@ -1641,7 +1734,11 @@ public nonisolated enum DioramaBakedShader {
             float2 patOff = u.shadowColour.y > 0.5 ? u.shadowColour.zw : float2(0.0);
             if (max(abs(patOff.x), abs(patOff.y)) > 60000.0) patOff = fmod(patOff, 4096.0);
             if (in.shell > 0.5 || in.building > 0.5) patOff = float2(0.0);
-            bakedPattern(pattern, in.world + float3(patOff, 0.0), n, faceN, in.bev, albedo, footprint * 0.7071, in.shell > 2.5);
+            bool zuriPbrTerrainPat = !plainWhite && u.shadowColour.y > 0.5 && in.shell < 0.5 && in.building < 0.5
+                                  && (pattern == 17.0 || pattern == 27.0);
+            if (!zuriPbrTerrainPat) {
+                bakedPattern(pattern, in.world + float3(patOff, 0.0), n, faceN, in.bev, albedo, footprint * 0.7071, in.shell > 2.5);
+            }
             if (!whitePart && in.shell > 2.5 && abs(faceN.z) < 0.25 && pattern != 24.0 && pattern != 82.0 && pattern != 57.0 && pattern != 81.0) {
                 // Painted reveals on the wall itself, with matching courses on both returns.
                 // Only actual changes of direction receive a pier, never a triangulation edge.
@@ -1658,105 +1755,181 @@ public nonisolated enum DioramaBakedShader {
                 albedo *= 1.0+fade*(0.09*(coat-.5)+edge*(0.13-0.24*(1.0-smoothstep(.025,.14,min(course,1.0-course)))));
             }
         }
-        // Natural ground in the Zuri engine: exposed strata on steep slopes and sea cliffs, a sand and
-        // coral-rock shore band, and the moving swash. Height-driven, so it follows the real terrain:
-        // the waves run up the beach to a height that rises and falls with each set (quick uprush,
-        // slow drain), cover the sand with a thin sheet of water and leave darker wet sand behind.
+        // Natural ground & coastal cliffs in the Zuri engine: unified band-limited multi-scale 3D
+        // triplanar PBR (coral limestone / volcanic basalt crags, sculpted earthy olive-moss 3D turf,
+        // crisp scalloped turf-over-rock overhang, compacted laterite earth, coastal sand & moving swash).
         float shoreWet = 0.0, sheet = 0.0, sheetFoam = 0.0;
+        float terrainRough = -1.0;
         float2 shoreP = tileXY + u.shadowColour.zw;
-        if (land && pattern == in.pattern && !plainWhite && u.shadowColour.y > 0.5) {
+        bool isBuildingFrag = in.shell > 0.5 || in.building > 0.5;
+        bool cliffRock = !isBuildingFrag && pattern == 17.0;
+        bool naturalTerrain = ((land && pattern == in.pattern) || cliffRock) && !plainWhite && u.shadowColour.y > 0.5;
+        if (naturalTerrain) {
             constexpr sampler ls(filter::linear, address::clamp_to_edge);
             float2 luv = float2(shoreP.x * u.fogColour.z + u.skyColour.w, shoreP.y * u.fogColour.w + u.bounceColour.w);
             float landD = max(coastMap.sample(ls, saturate(luv), level(0.0)).r - 0.5, 0.0) * 4176.0;
             float nearSea = 1.0 - smoothstep(40.0, 90.0, landD);
             float z = in.world.z;
-            // Seamless city-wide biome modulation (world shoreP + elevation + coast distance):
-            // warm coastal scrub near ocean, rich humid lowland greens in valleys, sun-baked
-            // upland ochre/savannah warmth on higher ridges — flows smoothly across tile seams.
-            float biomeN = bakedSoftFbm(shoreP * 0.0085);
-            float coastalBelt = 1.0 - smoothstep(18.0, 140.0, landD);
-            float upland = smoothstep(14.0, 42.0, z);
-            float3 coastalTint = float3(1.04, 1.01, 0.94);
-            float3 lowlandTint = float3(0.96, 1.03, 0.95);
-            float3 uplandTint  = float3(1.05, 0.98, 0.90);
-            float3 bTint = mix(lowlandTint, uplandTint, upland);
-            bTint = mix(bTint, coastalTint, coastalBelt * 0.7);
-            albedo *= mix(float3(1.0), bTint, 0.45 + 0.35 * biomeN);
+            float mpp = max(waterMpp, footprint * 0.7071);
+            float pbrFade = 1.0 - smoothstep(3.0, 14.0, mpp);
 
-            float steep = smoothstep(0.82, 0.52, geometric.z);
-            // --- NATIVE PIXEL-RESOLUTION TRUE 3D TRIPLANAR PBR (zero side-wall stretch, 60fps) ---
-            // Isotropic 1:1:1 world-space triplanar projection weights |N|^4:
-            // X-facing vertical walls -> YZ plane; Y-facing vertical walls -> XZ plane; flat tops -> XY plane.
-            float pbrFade = 1.0 - smoothstep(1.2, 6.0, waterMpp);
-            if (pbrFade > 0.01) {
+            if (pbrFade > 0.005) {
+                float wMeso  = 1.0 - smoothstep(0.55, 2.40, mpp);
+                float wDet   = 1.0 - smoothstep(0.16, 0.62, mpp);
+                float wFine  = 1.0 - smoothstep(0.045, 0.17, mpp);
+                float wMicro = 1.0 - smoothstep(0.014, 0.055, mpp);
+                float eps = clamp(mpp * 1.15, 0.022, 0.36);
+
                 float3 aw = pow(abs(geometric), float3(4.0));
                 aw /= max(aw.x + aw.y + aw.z, 1e-5);
-                float3 sp = float3(shoreP, z);
 
-                float rockScale = 0.095;
-                float3 rp = zuriTriRockPlane(sp.yz * rockScale) * aw.x
-                          + zuriTriRockPlane(sp.xz * rockScale) * aw.y
-                          + zuriTriRockPlane(sp.xy * rockScale) * aw.z;
-                float hRock = rp.x, rCrack = rp.y, rGrain = rp.z;
+                float greenRatio = albedo.g / max(albedo.r, 1e-4);
+                float grassSignal = smoothstep(1.04, 1.36, greenRatio) * smoothstep(0.018, 0.065, albedo.g);
+                float steep = smoothstep(0.84, 0.56, geometric.z);
+                float rockShare = cliffRock ? 1.0 : smoothstep(0.20, 0.72, steep);
+                float gentleSlope = smoothstep(0.72, 0.90, geometric.z);
+                float sandShare = cliffRock ? 0.0 : (1.0 - smoothstep(0.35, 1.15, z)) * nearSea * gentleSlope * (1.0 - grassSignal * 0.6);
 
-                // Directional micro-normal lighting in triplanar space (NW sun)
-                float epsR = 0.14;
-                float hRockS = zuriTriRockPlane(sp.yz * rockScale - epsR).x * aw.x
-                             + zuriTriRockPlane(sp.xz * rockScale - epsR).x * aw.y
-                             + zuriTriRockPlane(sp.xy * rockScale - epsR).x * aw.z;
-                float rockNdotL = clamp(0.92 + (hRock - hRockS) * 4.2, 0.32, 1.55);
-                float rockAO = clamp(0.55 + 0.45 * hRock - 0.48 * rCrack, 0.18, 1.0);
+                // 1) Sculpted 3D Triplanar Rock (weathered coral-limestone on coast, volcanic basalt inland)
+                float hRock = 0.5, rCrack = 0.0, rGrain = 0.5;
+                float3 rockBump = float3(0.0);
+                float3 rockAlb = albedo;
+                if (rockShare > 0.01 || cliffRock) {
+                    float3 rSum = float3(0.0);
+                    if (aw.x > 0.02) {
+                        float3 c = zuriRockEval(float2(shoreP.y, z), wMeso, wDet, wFine, wMicro);
+                        float hu = zuriRockEval(float2(shoreP.y + eps, z), wMeso, wDet, wFine, wMicro).x;
+                        float hv = zuriRockEval(float2(shoreP.y, z + eps), wMeso, wDet, wFine, wMicro).x;
+                        rSum += c * aw.x;
+                        rockBump.y += aw.x * (hu - c.x) / eps;
+                        rockBump.z += aw.x * (hv - c.x) / eps;
+                    }
+                    if (aw.y > 0.02) {
+                        float3 c = zuriRockEval(float2(shoreP.x + 11.7, z), wMeso, wDet, wFine, wMicro);
+                        float hu = zuriRockEval(float2(shoreP.x + 11.7 + eps, z), wMeso, wDet, wFine, wMicro).x;
+                        float hv = zuriRockEval(float2(shoreP.x + 11.7, z + eps), wMeso, wDet, wFine, wMicro).x;
+                        rSum += c * aw.y;
+                        rockBump.x += aw.y * (hu - c.x) / eps;
+                        rockBump.z += aw.y * (hv - c.x) / eps;
+                    }
+                    if (aw.z > 0.02) {
+                        float3 c = zuriRockEval(shoreP + float2(23.1, -13.7), wMeso, wDet, wFine, wMicro);
+                        float hu = zuriRockEval(shoreP + float2(23.1 + eps, -13.7), wMeso, wDet, wFine, wMicro).x;
+                        float hv = zuriRockEval(shoreP + float2(23.1, -13.7 + eps), wMeso, wDet, wFine, wMicro).x;
+                        rSum += c * aw.z;
+                        rockBump.x += aw.z * (hu - c.x) / eps;
+                        rockBump.y += aw.z * (hv - c.x) / eps;
+                    }
+                    hRock = rSum.x; rCrack = rSum.y; rGrain = rSum.z;
 
-                // Coral limestone near the coast, laterite-basalt inland (linear space)
-                float3 coralDark = float3(0.095, 0.068, 0.043);
-                float3 coralMid  = float3(0.296, 0.234, 0.156);
-                float3 coralHi   = float3(0.571, 0.479, 0.342);
-                float3 rockDark  = mix(float3(0.033, 0.033, 0.037), coralDark, nearSea);
-                float3 rockMid   = mix(float3(0.119, 0.107, 0.095), coralMid,  nearSea);
-                float3 rockHi    = mix(float3(0.274, 0.242, 0.205), coralHi,   nearSea);
-                float3 rockAlb   = mix(rockDark, rockMid, hRock);
-                rockAlb = mix(rockAlb, rockHi, saturate((hRock - 0.66) * 2.8) * 0.55);
-                rockAlb *= (0.86 + 0.28 * rGrain) * rockNdotL * rockAO;
+                    float coastalRock = max(nearSea, cliffRock ? 1.0 : 0.0);
+                    float3 rDark = mix(float3(0.0331, 0.0331, 0.0369), float3(0.0953, 0.0685, 0.0437), coastalRock);
+                    float3 rMid  = mix(float3(0.1195, 0.1070, 0.0953), float3(0.2961, 0.2346, 0.1559), coastalRock);
+                    float3 rHi   = mix(float3(0.2747, 0.2423, 0.2051), float3(0.5711, 0.4793, 0.3419), coastalRock);
+                    rockAlb = mix(rDark, rMid, hRock);
+                    rockAlb = mix(rockAlb, rHi, saturate((hRock - 0.64) * 2.8) * 0.58);
+                    float tideBand = (1.0 - smoothstep(0.10, 1.25, z)) * coastalRock;
+                    rockAlb = mix(rockAlb, rockAlb * float3(0.58, 0.58, 0.48), tideBand * 0.48);
+                    float rockCrevAO = clamp(0.60 + 0.40 * hRock - 0.44 * rCrack, 0.24, 1.0);
+                    float rockMicroAmb = clamp(0.97 - dot(rockBump, u.sun.xyz) * 0.14, 0.80, 1.18);
+                    rockAlb *= (0.88 + 0.24 * rGrain) * rockCrevAO * rockMicroAmb;
+                }
 
-                float turfScale = 0.088;
-                float hTurf = zuriTriTurfPlane(sp.yz * turfScale) * aw.x
-                            + zuriTriTurfPlane(sp.xz * turfScale) * aw.y
-                            + zuriTriTurfPlane(sp.xy * turfScale) * aw.z;
-                float epsG = 0.16;
-                float hTurfS = zuriTriTurfPlane(sp.yz * turfScale - epsG) * aw.x
-                             + zuriTriTurfPlane(sp.xz * turfScale - epsG) * aw.y
-                             + zuriTriTurfPlane(sp.xy * turfScale - epsG) * aw.z;
-                float turfNdotL = clamp(0.95 + (hTurf - hTurfS) * 4.6, 0.42, 1.52);
-                float turfAO = clamp(0.48 + 0.58 * hTurf, 0.32, 1.0);
-                float3 turfAlb = albedo * (0.76 + 0.48 * hTurf) * turfNdotL * turfAO;
+                // 2) Compacted Laterite Earth OR Coastal Coral Sand
+                float hSoil = 0.5, sPebble = 0.0, sGrain = 0.5;
+                float3 soilBump = float3(0.0);
+                float3 soilAlb = albedo;
+                if (rockShare < 0.99 && !cliffRock) {
+                    float isSandF = sandShare > 0.5 ? 1.0 : 0.0;
+                    float3 s0 = zuriSoilSandEval(shoreP, isSandF, wMeso, wDet, wFine, wMicro);
+                    float su = zuriSoilSandEval(shoreP + float2(eps, 0.0), isSandF, wMeso, wDet, wFine, wMicro).x;
+                    float sv = zuriSoilSandEval(shoreP + float2(0.0, eps), isSandF, wMeso, wDet, wFine, wMicro).x;
+                    hSoil = s0.x; sPebble = s0.y; sGrain = s0.z;
+                    soilBump = float3((su - hSoil) / eps, (sv - hSoil) / eps, 0.0);
 
-                // Crisp 3D scalloped turf-over-rock overhang seam + beveled sunlit rim + dark soil undercut lip
-                float vegMask = saturate(1.0 - steep * 1.15);
-                float edgeField = vegMask + (hTurf - hRock) * 0.30;
-                float mTurf = smoothstep(0.44, 0.50, edgeField);
-                float rimTopHL = smoothstep(0.48, 0.54, edgeField) * (1.0 - smoothstep(0.54, 0.62, edgeField));
-                float lipMask = saturate(mTurf * (1.0 - mTurf) * 4.0);
-                float underShadow = smoothstep(0.24, 0.44, edgeField) * (1.0 - mTurf);
+                    float3 earthBase = grassSignal > 0.35 ? float3(0.245, 0.175, 0.105) : albedo;
+                    float3 earthDark = earthBase * float3(0.72, 0.67, 0.62);
+                    float3 earthHi   = earthBase * float3(1.16, 1.13, 1.06);
+                    float3 earthCol  = mix(earthDark, earthHi, smoothstep(0.22, 0.78, hSoil));
+                    earthCol = mix(earthCol, earthHi * 1.12, sPebble * 0.55) * (0.92 + 0.16 * sGrain);
 
-                float3 soilLip = float3(0.012, 0.008, 0.004);
-                float3 rockWithShadow = rockAlb * (1.0 - 0.58 * underShadow);
-                float3 turfWithRim = turfAlb * (1.0 + 0.24 * rimTopHL);
-                float3 pbrSurface = mix(rockWithShadow, turfWithRim, mTurf);
-                pbrSurface = mix(pbrSurface, soilLip, lipMask * 0.78);
-                albedo = mix(albedo, pbrSurface, pbrFade);
+                    float3 sandCol = mix(float3(0.46, 0.39, 0.27), float3(0.72, 0.63, 0.46), smoothstep(0.20, 0.80, hSoil));
+                    sandCol = mix(sandCol, float3(0.84, 0.78, 0.64), sPebble * 0.45) * (0.93 + 0.14 * sGrain);
+                    soilAlb = mix(earthCol, sandCol, sandShare);
+                }
+
+                // 3) Sculpted Pillowy 3D Turf (earthy olive-moss palette + mid-cliff turf ledges)
+                float ledgePatch = smoothstep(0.34, 0.66, bakedSoft(shoreP * 0.11 + float2(2.3, -5.1)));
+                float cliffTopTurf = smoothstep(0.42, 0.76, geometric.z) * 0.94 * smoothstep(1.4, 2.8, z);
+                float cliffLedgeTurf = smoothstep(0.24, 0.50, geometric.z) * ledgePatch * 0.68 * smoothstep(1.2, 2.2, z);
+                float vegMask = cliffRock
+                    ? max(cliffTopTurf, cliffLedgeTurf)
+                    : grassSignal * smoothstep(0.56, 0.84, geometric.z);
+
+                float hTurf = 0.5;
+                float3 turfBump = float3(0.0);
+                float3 turfAlb = albedo;
+                if (vegMask > 0.04) {
+                    float3 t0 = zuriTurfEval(shoreP, wMeso, wDet, wFine, wMicro);
+                    float tu = zuriTurfEval(shoreP + float2(eps, 0.0), wMeso, wDet, wFine, wMicro).x;
+                    float tv = zuriTurfEval(shoreP + float2(0.0, eps), wMeso, wDet, wFine, wMicro).x;
+                    hTurf = t0.x;
+                    float tTone = t0.y, tMicro = t0.z;
+                    turfBump = float3((tu - hTurf) / eps, (tv - hTurf) / eps, 0.0);
+
+                    float3 gShadow = float3(0.0116, 0.0369, 0.0086);
+                    float3 gMid    = float3(0.0467, 0.1274, 0.0194);
+                    float3 gCrown  = float3(0.1620, 0.2747, 0.0369);
+                    turfAlb = mix(gShadow, gMid, hTurf);
+                    turfAlb = mix(turfAlb, gCrown, saturate((hTurf - 0.58) * 2.6) * 0.65);
+                    float tileLuma = clamp(dot(albedo, float3(0.2126, 0.7152, 0.0722)), 0.04, 0.55);
+                    float lawnMod = mix(0.86, 1.18, smoothstep(0.08, 0.38, tileLuma));
+                    float turfAO = clamp(0.48 + 0.56 * hTurf, 0.34, 1.0);
+                    float turfMicroAmb = clamp(0.98 - dot(turfBump, u.sun.xyz) * 0.16, 0.82, 1.16);
+                    turfAlb *= turfAO * turfMicroAmb * lawnMod * (0.90 + 0.20 * tTone) * (0.92 + 0.16 * tMicro);
+                }
+
+                // 4) Combine under-layer + crisp scalloped 3D turf-over-rock overhang
+                float underH = mix(hSoil, hRock, rockShare);
+                float3 underAlb = mix(soilAlb, rockAlb, rockShare);
+                float3 underBump = mix(soilBump * mix(0.32, 0.22, sandShare), rockBump * 0.36, rockShare);
+                float underRough = mix(mix(0.90, 0.84, sandShare), mix(0.76, 0.96, rCrack), rockShare);
+
+                float edgeField = vegMask + (hTurf - underH) * 0.34;
+                float edgeAA = clamp(0.032 + mpp * 0.035, 0.032, 0.10);
+                float mTurf = smoothstep(0.46 - edgeAA, 0.46 + edgeAA, edgeField);
+                float rimHL = smoothstep(0.46, 0.55, edgeField) * (1.0 - smoothstep(0.55, 0.65, edgeField));
+                float lipBevel = saturate(mTurf * (1.0 - mTurf) * 4.0);
+                float underShadow = smoothstep(0.24, 0.46, edgeField) * (1.0 - mTurf);
+
+                float cliffEdgeStr = mix(0.55, 1.0, rockShare);
+                float3 soilLip = float3(0.0116, 0.0086, 0.0048);
+                float3 underShaded = underAlb * (1.0 - (0.28 + 0.28 * cliffEdgeStr) * underShadow);
+                float3 turfShaded  = turfAlb * (1.0 + (0.16 + 0.14 * cliffEdgeStr) * rimHL);
+
+                float3 pbrAlb = mix(underShaded, turfShaded, mTurf);
+                pbrAlb = mix(pbrAlb, soilLip, lipBevel * (0.42 + 0.28 * cliffEdgeStr));
+
+                float3 edgeGrad = turfBump - underBump;
+                float3 finalBump = mix(underBump, turfBump * 0.42, mTurf) + edgeGrad * (lipBevel * 0.40);
+                float3 tangBump = finalBump - geometric * dot(finalBump, geometric);
+                float bumpLen = length(tangBump);
+                if (bumpLen > 1.15) tangBump *= 1.15 / bumpLen;
+                n = normalize(n - tangBump * pbrFade);
+
+                float turfRough = mix(0.76, 0.90, 1.0 - hTurf);
+                terrainRough = mix(0.84, mix(underRough, turfRough, mTurf), pbrFade);
+                albedo = mix(albedo, pbrAlb, pbrFade);
             }
-            if (nearSea > 0.0 && z < 0.9) {
-                float sandy = (1.0 - smoothstep(0.35, 0.9, z)) * nearSea;
-                float rock = smoothstep(0.55, 0.7, bakedSoftFbm(shoreP * 0.08));
-                float3 shoreC = mix(float3(0.717623, 0.612066, 0.400864), float3(0.325037, 0.290352, 0.217638), rock * 0.7);
-                albedo = mix(albedo, shoreC, sandy * 0.75);
+
+            // Animated coastal swash on gentle beaches only (never on vertical coral cliffs)
+            if (!cliffRock && nearSea > 0.0 && z < 0.9 && geometric.z > 0.72) {
                 float surfVis = 1.0 - smoothstep(1.5, 5.0, waterMpp);
                 if (surfVis > 0.0) {
                     float t = u.tile.z;
                     float along = zwNoise(shoreP * 0.015) * 0.7 + zwNoise(shoreP * 0.06) * 0.15;
                     float ph = fract(t / 8.0 + along);
                     float s = ph < 0.28 ? smoothstep(0.0, 0.28, ph) : 1.0 - smoothstep(0.28, 1.0, ph);
-                    // Fully drained between waves (no standing sheet left on the sand).
                     float reach = -0.02 + 0.36 * s * (0.7 + 0.3 * zwNoise(shoreP * 0.11 + 3.1));
                     float edge = reach + (zwNoise(shoreP * 0.7 + float2(t * 0.1, 0.0)) - 0.5) * 0.03;
                     sheet = (1.0 - smoothstep(edge - 0.03, edge, z)) * nearSea * surfVis;
@@ -1767,6 +1940,24 @@ public nonisolated enum DioramaBakedShader {
                 }
             }
             albedo *= 1.0 - 0.4 * shoreWet;
+        } else if (!isBuildingFrag && !plainWhite && u.shadowColour.y > 0.5 && pattern == 27.0) {
+            // Band-limited compacted Tanzanian laterite dirt road with PBR normal perturbation
+            float mpp = max(waterMpp, footprint * 0.7071);
+            float wMeso  = 1.0 - smoothstep(0.55, 2.40, mpp);
+            float wDet   = 1.0 - smoothstep(0.16, 0.62, mpp);
+            float wFine  = 1.0 - smoothstep(0.045, 0.17, mpp);
+            float wMicro = 1.0 - smoothstep(0.014, 0.055, mpp);
+            float eps = clamp(mpp * 1.15, 0.022, 0.30);
+            float3 d0 = zuriSoilSandEval(shoreP, 0.0, wMeso, wDet, wFine, wMicro);
+            float du = zuriSoilSandEval(shoreP + float2(eps, 0.0), 0.0, wMeso, wDet, wFine, wMicro).x;
+            float dv = zuriSoilSandEval(shoreP + float2(0.0, eps), 0.0, wMeso, wDet, wFine, wMicro).x;
+            float3 packed = albedo * float3(0.84, 0.78, 0.72);
+            float3 dusty  = albedo * float3(1.13, 1.09, 1.02);
+            albedo = mix(packed, dusty, smoothstep(0.25, 0.78, d0.x));
+            albedo = mix(albedo, dusty * 1.10, d0.y * 0.45) * (0.93 + 0.14 * d0.z);
+            float3 db = float3((du - d0.x) / eps, (dv - d0.x) / eps, 0.0);
+            n = normalize(n - db * 0.28);
+            terrainRough = 0.92;
         }
         float grimeRough = 0.0;
         if (detailed && !whitePart && kGrime > 0.0 && (in.shell > 0.5 || in.building > 0.5)) {
@@ -1931,7 +2122,7 @@ public nonisolated enum DioramaBakedShader {
             // albedo x irradiance): sun with its shadow, sky and ground bounce with ambient occlusion,
             // one bounce of indirect light and, at night, the street lamps.
             float2 mr = bakedMaterial(pattern);
-            float rough = min(mr.x + grimeRough, 1.0), metal = mr.y;
+            float rough = terrainRough > 0.0 ? terrainRough : min(mr.x + grimeRough, 1.0), metal = mr.y;
             // Skyscraper curtain walls: tinted glass panes in brushed aluminium mullions and transoms.
             bool curtain = pattern == 24.0 || pattern == 82.0;
             bool transCurtain = pattern == 57.0;
