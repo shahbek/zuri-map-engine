@@ -821,9 +821,16 @@ public nonisolated enum DioramaBakedShader {
         bool plainWhite = bakedPlainWhite(in, pattern, albedo, u);
         bool whitePart = plainWhite && (in.shell > 0.5 || in.building > 0.5);
         if (plainWhite && !whitePart) albedo = BAKED_PLAIN_WHITE;   // land: roads mix in over it below
-        if (decalLand) {
+        {
+            // Sampled outside the branch so the edge width (fwidth) has well-defined derivatives.
+            // Up close (a pixel smaller than ~1.5 mask texels) the B-spline sample rounds the texel
+            // staircase into a smooth curve; further out the mipmapped sample already averages it.
             constexpr sampler ds(filter::linear, mip_filter::linear, address::clamp_to_edge, max_anisotropy(4));
-            pattern = bakedApplyDecal(decal.sample(ds, duv, gradient2d(dgx, dgy)), pattern, albedo);
+            constexpr sampler dsc(filter::linear, address::clamp_to_edge);
+            float texPerPx = max(length(dgx), length(dgy)) * float(decal.get_width());
+            float4 dm = texPerPx < 1.5 ? bakedDecalCubic(decal, dsc, duv) : decal.sample(ds, duv, gradient2d(dgx, dgy));
+            float aa = clamp(fwidth(dm.r) * 0.75, 0.04, 0.30);
+            if (decalLand) pattern = bakedApplyDecal(dm, pattern, albedo, aa);
         }
         if (plainWhite && !whitePart && pattern == in.pattern) pattern = 0.0;   // plain land, no grain
         // Pixel footprint in metres. The bevel and non-roof patterns have a detail cutoff;
@@ -1100,29 +1107,30 @@ public nonisolated enum DioramaBakedShader {
             float mpp = max(waterMpp, footprint * 0.7071);
             float wMeso  = 1.0 - smoothstep(0.60, 2.60, mpp);
             float wDet   = 1.0 - smoothstep(0.18, 0.68, mpp);
-            float wFine  = 1.0 - smoothstep(0.050, 0.19, mpp);
-            float wMicro = 1.0 - smoothstep(0.016, 0.065, mpp);
-            float eps = clamp(mpp * 0.85, 0.012, 0.26);
+            // Fine aggregate only appears very close and never at full strength: smooth tarmac.
+            float wFine  = (1.0 - smoothstep(0.025, 0.10, mpp)) * 0.6;
+            float wMicro = (1.0 - smoothstep(0.010, 0.035, mpp)) * 0.4;
+            float eps = clamp(mpp * 1.2, 0.03, 0.30);
             float4 a0 = zuriAsphaltEval(shoreP, wMeso, wDet, wFine, wMicro);
             float au = zuriAsphaltEval(shoreP + float2(eps, 0.0), wMeso, wDet, wFine, wMicro).x;
             float av = zuriAsphaltEval(shoreP + float2(0.0, eps), wMeso, wDet, wFine, wMicro).x;
             // Measure proximity to the asphalt boundary/curb edge using the tile's decal road mask
             float curbGrime = 0.0;
             if (decalLand) {
-                constexpr sampler csCurb(filter::linear, address::clamp_to_edge);
+                // Soft gutter band ~1 m wide: blurred mip taps averaged (no min(), which traced the
+                // mask's texel staircase as a jagged dark line).
+                constexpr sampler csCurb(filter::linear, mip_filter::linear, address::clamp_to_edge);
                 float2 mUV = float2(0.5 / max(u.tile.x, 1.0), 0.5 / max(u.tile.y, 1.0));
-                float r1 = 0.75, r2 = 1.55;
-                float dE1 = decal.sample(csCurb, duv + float2( mUV.x * r1, 0.0), level(0.0)).r;
-                float dW1 = decal.sample(csCurb, duv + float2(-mUV.x * r1, 0.0), level(0.0)).r;
-                float dN1 = decal.sample(csCurb, duv + float2(0.0,  mUV.y * r1), level(0.0)).r;
-                float dS1 = decal.sample(csCurb, duv + float2(0.0, -mUV.y * r1), level(0.0)).r;
-                float dNE2 = decal.sample(csCurb, duv + float2( mUV.x * r2,  mUV.y * r2), level(0.0)).r;
-                float dNW2 = decal.sample(csCurb, duv + float2(-mUV.x * r2,  mUV.y * r2), level(0.0)).r;
-                float dSE2 = decal.sample(csCurb, duv + float2( mUV.x * r2, -mUV.y * r2), level(0.0)).r;
-                float dSW2 = decal.sample(csCurb, duv + float2(-mUV.x * r2, -mUV.y * r2), level(0.0)).r;
-                float edgeNear = 1.0 - min(min(dE1, dW1), min(dN1, dS1));
-                float edgeMid  = 1.0 - 0.25 * (dNE2 + dNW2 + dSE2 + dSW2);
-                curbGrime = saturate(edgeNear * 0.75 + edgeMid * 0.45);
+                float r1 = 1.2, r2 = 2.4;
+                float near4 = 0.25 * (decal.sample(csCurb, duv + float2( mUV.x * r1, 0.0), level(1.5)).r
+                                    + decal.sample(csCurb, duv + float2(-mUV.x * r1, 0.0), level(1.5)).r
+                                    + decal.sample(csCurb, duv + float2(0.0,  mUV.y * r1), level(1.5)).r
+                                    + decal.sample(csCurb, duv + float2(0.0, -mUV.y * r1), level(1.5)).r);
+                float mid4 = 0.25 * (decal.sample(csCurb, duv + float2( mUV.x * r2,  mUV.y * r2), level(2.0)).r
+                                   + decal.sample(csCurb, duv + float2(-mUV.x * r2,  mUV.y * r2), level(2.0)).r
+                                   + decal.sample(csCurb, duv + float2( mUV.x * r2, -mUV.y * r2), level(2.0)).r
+                                   + decal.sample(csCurb, duv + float2(-mUV.x * r2, -mUV.y * r2), level(2.0)).r);
+                curbGrime = smoothstep(0.02, 0.45, saturate((1.0 - near4) * 0.7 + (1.0 - mid4) * 0.5));
             }
             // Darker cool-charcoal gravel/tarmac with crisp crushed-stone aggregate & dark curb edges
             float3 baseTarmac  = min(albedo, float3(0.135, 0.138, 0.145));
@@ -1130,18 +1138,19 @@ public nonisolated enum DioramaBakedShader {
             float3 wornGravel  = baseTarmac * float3(1.12, 1.11, 1.08);
             albedo = mix(darkBitumen, wornGravel, smoothstep(0.24, 0.78, a0.y));
             // Crisp gravel aggregate contrast & quartz mineral specks
-            float gravelGrain = 0.90 + 0.20 * a0.x;
+            // Smooth, even tarmac: only a gentle tonal drift, faint aggregate and rare dull specks.
+            float gravelGrain = 0.965 + 0.07 * a0.x;
             albedo *= gravelGrain;
-            albedo = mix(albedo, albedo * float3(1.34, 1.32, 1.28), a0.z * 0.52);
-            albedo *= 1.0 - 0.30 * a0.w; // hairline tar-sealed crack
-            // Darken along the curb edge (gutter grime, rubber/brake dust, dampness)
-            albedo *= mix(1.0, 0.64, curbGrime);
+            albedo = mix(albedo, albedo * float3(1.10, 1.10, 1.08), a0.z * 0.18);
+            albedo *= 1.0 - 0.16 * a0.w; // hairline tar-sealed crack
+            // Darken softly along the curb edge (gutter grime, rubber/brake dust, dampness)
+            albedo *= mix(1.0, 0.80, curbGrime);
             float3 ab = float3((au - a0.x) / eps, (av - a0.x) / eps, 0.0);
             float abLen = length(ab);
-            if (abLen > 0.95) ab *= 0.95 / abLen;
-            n = normalize(n - ab * 0.28);
-            // Worn tracks slightly smoother (0.70), coarse gravel & curb edges rougher (0.92)
-            terrainRough = mix(0.70, 0.92, saturate(smoothstep(0.28, 0.75, a0.x) + curbGrime * 0.25));
+            if (abLen > 0.6) ab *= 0.6 / abLen;
+            n = normalize(n - ab * 0.10);
+            // Satin tarmac: worn tracks smoother (0.62), edges a little rougher (0.82)
+            terrainRough = mix(0.62, 0.82, saturate(smoothstep(0.30, 0.80, a0.x) * 0.6 + curbGrime * 0.3));
         } else if (!isBuildingFrag && !plainWhite && u.shadowColour.y > 0.5 && pattern == 27.0) {
             // Band-limited compacted Tanzanian laterite dirt road with smooth PBR micro-normals
             float mpp = max(waterMpp, footprint * 0.7071);
