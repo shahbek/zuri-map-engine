@@ -173,6 +173,10 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
     /// The raised Dar patch: a fine grid over the Dar window displaced by the engine's one ground
     /// height (`ZuriGroundHeights`), drawn with the globe's own shading in place of the coarse grid.
     private var patchPipeline: MTLRenderPipelineState?
+    /// Camera-local high-resolution Tanzania terrain patch (`128x128` grid reusing `chunkIndices`),
+    /// active when zoomed into Tanzania outside Dar so Kilimanjaro, Meru, Ngorongoro and Usambara
+    /// keep smooth 3D silhouettes instead of 9.7 km coarse globe triangles.
+    private var tzPatchPipeline: MTLRenderPipelineState?
     private var patchVertices: MTLBuffer?
     /// Four triangle orders (north, south, east, west rows first), so the patch paints far to near.
     private var patchIndices: [MTLBuffer] = []
@@ -212,6 +216,7 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
         puffPipeline = pipeline("zuriPuffVertex", "zuriPuffFragment", blend: true)
         treePipeline = pipeline("zuriTreeVertex", "zuriTreeFragment", blend: true)
         patchPipeline = pipeline("zuriGlobePatchVertex", "zuriGlobeFragment", blend: true)
+        tzPatchPipeline = pipeline("zuriTzPatchVertex", "zuriGlobeFragment", blend: true)
         treeShadowPipeline = pipeline("zuriTreeShadowVertex", "zuriShadowFragment", blend: true) { c in
             c.writeMask = .alpha
             c.alphaBlendOperation = .max
@@ -935,6 +940,7 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
         encoder.setFragmentTexture(snap.darGlow, index: 5)
         encoder.setFragmentTexture(snap.dem, index: 6)
         encoder.setFragmentTexture(areaField ?? land, index: 7)
+        encoder.setFragmentTexture(snap.tanzaniaHeight ?? land, index: 8)
         var look = style
         if !snap.hasDEM { look.dem.w = 0 }
         encoder.setFragmentBytes(&look, length: MemoryLayout<ZuriStyle>.stride, index: 2)
@@ -962,6 +968,40 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
                 encoder.setDepthStencilState(depthReset)
                 encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
                 encoder.setDepthStencilState(noDepth)
+            }
+            // Camera-local fine Tanzania terrain patch when zoomed into Tanzania (`zoom >= 6.5`)
+            // so Kilimanjaro, Meru, Ngorongoro & Usambara keep smooth 3D mountain silhouettes.
+            let tw = snap.windows.tanzania
+            let inTz = camera.latitude >= Double(tw.x) - 0.5 && camera.latitude <= Double(tw.z) + 0.5
+                && camera.longitude >= Double(tw.y) - 0.5 && camera.longitude <= Double(tw.w) + 0.5
+            if inTz, camera.zoom >= 6.5, lift > 0, let tzPatchPipeline,
+               snap.tanzaniaHeight != nil,
+               let fineGrid = chunkLevels.first(where: { $0.cells == 128 }) {
+                let halfSpan = min(max(300.0 / exp2(camera.zoom), 0.14), 3.0)
+                let snapStep = max(halfSpan / 32.0, 0.002)
+                let cLat = (camera.latitude / snapStep).rounded() * snapStep
+                let cLon = (camera.longitude / snapStep).rounded() * snapStep
+                var patchBox = SIMD4<Float>(
+                    Float(max(cLat - halfSpan, Double(tw.x))),
+                    Float(max(cLon - halfSpan, Double(tw.y))),
+                    Float(min(cLat + halfSpan, Double(tw.z))),
+                    Float(min(cLon + halfSpan, Double(tw.w)))
+                )
+                if patchBox.z - patchBox.x > 0.02 && patchBox.w - patchBox.y > 0.02 {
+                    encoder.setRenderPipelineState(tzPatchPipeline)
+                    encoder.setDepthStencilState(puffDepth)
+                    bindLift(encoder, land: land, globeHeight: snap.globeHeight, tanzaniaHeight: snap.tanzaniaHeight)
+                    encoder.setVertexBytes(&patchBox, length: MemoryLayout<SIMD4<Float>>.stride, index: 2)
+                    encoder.drawIndexedPrimitives(type: .triangle, indexCount: fineGrid.count, indexType: .uint16,
+                                                  indexBuffer: chunkIndices, indexBufferOffset: fineGrid.offset, instanceCount: 1)
+                    globeTriangles += fineGrid.count / 3
+                    if let depthResetPipeline {
+                        encoder.setRenderPipelineState(depthResetPipeline)
+                        encoder.setDepthStencilState(depthReset)
+                        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                        encoder.setDepthStencilState(noDepth)
+                    }
+                }
             }
         }
 
