@@ -47,7 +47,8 @@ public nonisolated struct ZuriGlobeUniforms {
     public var serviceArea: SIMD4<Float> = .zero
     /// The service area outline field's box: south, west, north, east (degrees).
     public var areaBox: SIMD4<Float> = .zero
-    /// Feature flags: x = 1 when `tanzania_height.zr16` is bound, y = 1 when `tanzania_detail.png` is bound.
+    /// Feature flags: x = 1 when `tanzania_height.zr16` is bound, y = 1 when `tanzania_detail.png` is bound,
+    /// z = 1 when the Tanzania biome paint (`tanzania_biome_albedo.jpg` + `tanzania_biome_material.jpg`) is bound.
     public var flags: SIMD4<Float> = .zero
     public init() {}
 }
@@ -93,6 +94,11 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
     private var tanzaniaHeight: MTLTexture?
     /// Companion sculpted Tanzania detail map (`tanzania_detail.png`, 1024x1024 RGB: R=flow, G=canopy, B=rock_ao).
     private var tanzaniaDetail: MTLTexture?
+    /// Tanzania painted from real data (`tools/zuri-globe/make_tanzania_biomes.py`): ESA WorldCover shares,
+    /// RESOLVE ecoregions and DEM mountain zones. Albedo 4160x3840 RGB; material 2080x1920 RGB
+    /// (R canopy, G mineral, B fields). Both cover the `tanzania` window, row 0 north.
+    private var tanzaniaBiome: MTLTexture?
+    private var tanzaniaMaterial: MTLTexture?
     /// The highest ground (0...1) in each chunk, for the in-view test.
     private var chunkTop = [Float](repeating: 0, count: 512)
     /// Empties the depth buffer after the raised globe, so the rest of the frame draws as before.
@@ -292,6 +298,8 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
         let (loadedHeight, loadedChunkTop) = Self.buildGlobeHeight(device: device)
         let loadedTanzaniaHeight = Self.buildTanzaniaHeight(device: device)
         let loadedTanzaniaDetail = ZuriTextures.load(device: device, name: "tanzania_detail", ext: "png", gray: false)
+        let loadedTanzaniaBiome = ZuriTextures.load(device: device, name: "tanzania_biome_albedo", ext: "jpg", gray: false)
+        let loadedTanzaniaMaterial = ZuriTextures.load(device: device, name: "tanzania_biome_material", ext: "jpg", gray: false)
         let loadedDarGlow = ZuriTextures.loadR16(device: device, name: "dar_glow") ?? Self.blackTexture(device: device)
         let relief = ZuriTerrain.dem(device: device)
         let loadedHasDEM = relief != nil
@@ -309,7 +317,10 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
         }
         var puffMesh = Self.makePuffMesh(device: device)
         let builtPuffs = Self.makePuffs(device: device, cloudVariants: &puffMesh.variants)
-        let builtTrees = Self.makeTrees(device: device)
+        // The globe has no trees (design contract): the land's colour comes from the biome paint alone.
+        let builtTrees: (vertices: MTLBuffer?, indices: MTLBuffer?, instances: MTLBuffer?,
+                         kinds: [(vertexOffset: Int, indexOffset: Int, indexCount: Int, instanceOffset: Int, instanceCount: Int)], count: Int)
+            = (nil, nil, nil, [], 0)
 
         // Move static globe, cloud, patch and tree buffers into private GPU memory in one blit.
         let initialChunkIndices = assetLock.withLock { chunkIndices }
@@ -347,6 +358,8 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
             globeHeight = loadedHeight
             tanzaniaHeight = loadedTanzaniaHeight
             tanzaniaDetail = loadedTanzaniaDetail
+            tanzaniaBiome = loadedTanzaniaBiome
+            tanzaniaMaterial = loadedTanzaniaMaterial
             chunkTop = loadedChunkTop
             darGlow = loadedDarGlow
             hasDEM = loadedHasDEM
@@ -822,6 +835,8 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
                 globeHeight: globeHeight,
                 tanzaniaHeight: tanzaniaHeight,
                 tanzaniaDetail: tanzaniaDetail,
+                tanzaniaBiome: tanzaniaBiome,
+                tanzaniaMaterial: tanzaniaMaterial,
                 darGlow: darGlow,
                 dem: dem,
                 hasDEM: hasDEM,
@@ -934,7 +949,8 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
         }
         u.serviceArea = SIMD4(Float(area.latitude), Float(area.longitude), areaField != nil ? 1 : 0, mip)
         u.areaBox = areaFieldBox
-        u.flags = SIMD4(snap.tanzaniaHeight != nil ? 1 : 0, snap.tanzaniaDetail != nil ? 1 : 0, 0, 0)
+        u.flags = SIMD4(snap.tanzaniaHeight != nil ? 1 : 0, snap.tanzaniaDetail != nil ? 1 : 0,
+                        snap.tanzaniaBiome != nil && snap.tanzaniaMaterial != nil ? 1 : 0, 0)
         encoder.setVertexBytes(&u, length: MemoryLayout<ZuriGlobeUniforms>.stride, index: 1)
         encoder.setFragmentBytes(&u, length: MemoryLayout<ZuriGlobeUniforms>.stride, index: 0)
 
@@ -950,6 +966,8 @@ public nonisolated final class ZuriGlobeRenderer: @unchecked Sendable {
         encoder.setFragmentTexture(areaField ?? land, index: 7)
         encoder.setFragmentTexture(snap.tanzaniaHeight ?? land, index: 8)
         encoder.setFragmentTexture(snap.tanzaniaDetail ?? land, index: 9)
+        encoder.setFragmentTexture(snap.tanzaniaBiome ?? land, index: 10)
+        encoder.setFragmentTexture(snap.tanzaniaMaterial ?? land, index: 11)
         var look = style
         if !snap.hasDEM { look.dem.w = 0 }
         encoder.setFragmentBytes(&look, length: MemoryLayout<ZuriStyle>.stride, index: 2)
