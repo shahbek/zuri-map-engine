@@ -351,10 +351,29 @@ public nonisolated enum DioramaBakedMaterials {
     // Realistic darker charcoal gravel/tarmac base (linear) so roads never look pale lavender-grey
     // and transition cleanly into curbs without a bright rim.
     constant float3 BAKED_ASPHALT_ALBEDO = float3(0.142, 0.145, 0.152);
-    static float bakedApplyDecal(float4 d, float pattern, thread float3 &albedo) {
+    // Cubic B-spline sample of the road mask from four bilinear taps. The mask is ~0.4 m per texel, so
+    // a plain bilinear 0.5 contour follows the texel staircase; the B-spline turns it into a smooth curve.
+    static inline float4 bakedDecalCubic(texture2d<float> t, sampler s, float2 uv) {
+        float2 sz = float2(t.get_width(), t.get_height());
+        float2 st = uv * sz - 0.5;
+        float2 i = floor(st), f = st - i;
+        float2 f2 = f * f, f3 = f2 * f;
+        float2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0;
+        float2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+        float2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0;
+        float2 w3 = f3 / 6.0;
+        float2 g0 = w0 + w1, g1 = w2 + w3;
+        float2 h0 = (i - 0.5 + w1 / g0) / sz;
+        float2 h1 = (i + 1.5 + w3 / g1) / sz;
+        return g0.y * (g0.x * t.sample(s, float2(h0.x, h0.y), level(0.0)) + g1.x * t.sample(s, float2(h1.x, h0.y), level(0.0)))
+             + g1.y * (g0.x * t.sample(s, float2(h0.x, h1.y), level(0.0)) + g1.x * t.sample(s, float2(h1.x, h1.y), level(0.0)));
+    }
+
+    static float bakedApplyDecal(float4 d, float pattern, thread float3 &albedo, float aa = 0.15) {
         // Asphalt always wins: wherever the asphalt mask covers, the surface is asphalt, and dirt only
-        // shows where there is no asphalt (no dirt haze fading over the tarmac).
-        float road = smoothstep(0.35, 0.65, d.r), dirt = smoothstep(0.25, 0.75, d.g) * (1.0 - road);
+        // shows where there is no asphalt (no dirt haze fading over the tarmac). `aa` is the half-width
+        // of the edge ramp in mask units, about one screen pixel, so edges are smooth at every zoom.
+        float road = smoothstep(0.5 - aa, 0.5 + aa, d.r), dirt = smoothstep(0.25, 0.75, d.g) * (1.0 - road);
         float p = pattern;
         float cover = max(road, dirt);
         float3 surf = mix(BAKED_DIRT_ALBEDO, BAKED_ASPHALT_ALBEDO, road);
@@ -885,7 +904,7 @@ public nonisolated enum DioramaBakedMaterials {
         // Hairline sealed crack on older weathered stretches
         float cf = bakedSoft(uv * 0.34 + float2(57.0, 23.0));
         float crack = (1.0 - smoothstep(0.003, 0.011, abs(cf - 0.5))) * smoothstep(0.56, 0.72, a1) * wDet;
-        float h = a2 * 0.32 + a3 * 0.28 + agg * 0.24 + micro * 0.16 - crack * 0.18;
+        float h = a2 * 0.38 + a3 * 0.32 + agg * 0.20 + micro * 0.10 - crack * 0.12;
         // x: height, y: macro age, z: mineral glint, w: crack
         return float4(h, a1 * 0.65 + a2 * 0.35, mineral, crack);
     }
