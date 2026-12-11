@@ -677,27 +677,54 @@ public nonisolated enum DioramaBakedShader {
         float cover = ((floor(hi)-floor(lo))*duty + min(fract(hi),duty)-min(fract(lo),duty))/w;
         return mix(saturate(cover), duty, smoothstep(0.48, 1.0, w));
     }
+    // Shared Slipway-terracotta (case 41) tactile helpers: smooth 4-edge pillowed bevel on N
+    // and two-scale organic wear/patina (micro grain + broad sun/moisture blotches).
+    static float3 bakedCushion(float3 N, float3 T, float3 S, float2 f, float strength, float r0, float r1) {
+        float cush = 1.0 - smoothstep(r0, r1, max(abs(f.x), abs(f.y)));
+        return normalize(N + (T * f.x + S * f.y) * (strength * (1.0 - cush)));
+    }
+    static float bakedWear(float2 uv, float microFreq, float macroFreq, float microAmp, float macroAmp, float seed) {
+        return (1.0 - microAmp * 0.5) + microAmp * bakedSoft(uv * microFreq)
+             - macroAmp * smoothstep(0.54, 0.82, bakedSoft(uv * macroFreq + seed));
+    }
+
     static void bakedRoofPattern(int id, float3 p, float3 F, float3 dx, float3 dy, thread float3 &N, thread float3 &a) {
         // On offset and deck meshes the finish is continuous in plan: a triangulation
         // edge is not a roofing joint. The fine grain fades independently of the lap.
         if (id>=68) {
             float2 w=abs(dx.xy)+abs(dy.xy);
+            float wm=max(w.x,w.y);
             if (id==68 || id==73) {
-                if (max(w.x,w.y)<2.8) {
+                if (wm<2.8) {
                     float2 q=p.xy/2.8;
-                    float seams=max(bakedStrip(q.x,w.x/2.8,.014),bakedStrip(q.y,w.y/2.8,.014));
-                    float tone=bakedSoft(q*.94+float2(2.3,7.2))-.5;
-                    a*=1.0-0.075*seams+0.065*tone*(1.0-smoothstep(.3,2.6,max(w.x,w.y)));
+                    float fade=1.0-smoothstep(.35,2.2,wm);
+                    float seams=max(bakedStrip(q.x,w.x/2.8,.018),bakedStrip(q.y,w.y/2.8,.018));
+                    float2 cell=floor(q), f=fract(q)-0.5;
+                    float h1=bakedHash(cell), h2=bakedHash(cell+float2(17.0,3.0));
+                    float3 slab=mix(float3(1.05,1.02,0.96),float3(0.92,0.94,0.97),h1)*(0.94+0.12*h2);
+                    float wear=bakedWear(p.xy,1.1,0.25,0.10,0.08,8.0);
+                    a*=mix(float3(1.0),slab*wear,fade);
+                    a=mix(a,float3(0.24,0.23,0.22),seams*0.55*fade);
+                    N=bakedCushion(N,float3(1,0,0),float3(0,1,0),f,0.20*fade,0.38,0.50);
                 }
                 return;
             }
             float row=id==69 ? .48 : id==71 ? .51 : 2.0;
             float bay=id==69 ? .37 : id==71 ? .68 : .62;
-            float v=p.y/row,x=p.x/bay;
+            float v=p.y/row, x=p.x/bay;
+            float rowId=floor(v);
+            float xs=id!=70 ? (x+0.5*fmod(rowId,2.0)) : x;
             float lap=bakedStrip(v,w.y/row,.095);
             float join=bakedStrip(x,w.x/bay,.08);
             if (id!=70) join=mix(join,bakedStrip(x+.5,w.x/bay,.08),bakedStrip(v*.5+.25,w.y/row*.5,.5));
-            a*=1.0-0.105*max(lap,join);
+            float fade=1.0-smoothstep(.16,.55,max(w.x/bay,w.y/row));
+            float2 cell=float2(floor(xs),rowId), f=float2(fract(xs),fract(v))-0.5;
+            float h1=bakedHash(cell), h2=bakedHash(cell+float2(17.0,3.0));
+            float3 unit=mix(float3(1.08,1.02,0.94),float3(0.89,0.92,0.98),h1)*(0.92+0.16*h2);
+            float wear=bakedWear(p.xy,2.2,0.36,0.09,0.06,5.0);
+            a*=mix(float3(1.0),unit*wear,fade);
+            a=mix(a,a*float3(0.54,0.52,0.50),max(lap,join)*0.48);
+            N=bakedCushion(N,float3(1,0,0),float3(0,1,0),f,0.24*fade,0.30,0.50);
             return;
         }
         // F is the authored plane normal, before facing the eye or applying the bevel. T follows
@@ -723,19 +750,49 @@ public nonisolated enum DioramaBakedShader {
             float joint=bakedStrip(x,wx,0.075);
             if (id!=22) joint=mix(joint,bakedStrip(x+0.5,wx,0.075), bakedStrip(y*0.5+0.25,wy*0.5,0.5));
             float lap=bakedStrip(y,wy,0.10);
-            a *= 1.0-0.15*(lap+(1.0-lap)*joint);
+            float fade=1.0-smoothstep(.16,.55,max(wx,wy));
+            float rowId=floor(y);
+            float xs=id!=22 ? (x+0.5*fmod(rowId,2.0)) : x;
+            float2 cell=float2(floor(xs),rowId), f=float2(fract(xs),fract(y))-0.5;
+            float h1=bakedHash(cell), h2=bakedHash(cell+float2(17.0,3.0));
+            float3 warmT=id==22 ? float3(1.05,1.02,0.96) : (id==67 ? float3(1.10,0.98,0.89) : float3(1.08,1.04,0.98));
+            float3 coolT=id==22 ? float3(0.92,0.94,0.97) : (id==67 ? float3(0.87,0.82,0.84) : float3(0.88,0.93,1.02));
+            float3 unit=mix(warmT,coolT,h1)*(id==22 ? (0.94+0.12*h2) : (0.91+0.18*h2));
+            float wear=bakedWear(float2(u,s),id==22 ? 1.1 : 2.4,id==22 ? 0.25 : 0.36,0.09,id==22 ? 0.08 : 0.06,7.0);
+            float seam=lap+(1.0-lap)*joint;
+            a*=mix(float3(1.0),unit*wear,fade);
+            float3 seamCol=id==22 ? float3(0.24,0.23,0.22) : a*float3(0.52,0.53,0.56);
+            a=mix(a*(1.0-0.15*seam),mix(a,seamCol,seam*0.60),fade);
+            N=bakedCushion(N,T,S,f,(id==22 ? 0.22 : 0.28)*fade,id==22 ? 0.38 : 0.30,0.50);
             N=normalize(N+S*(0.13*(bakedStrip(y-.06,wy,.09)-bakedStrip(y+.06,wy,.09))));
         } else if (id==32 || id==65) {
             float pitch=id==32 ? 0.85 : 0.67;
-            float x=u/pitch,w=wu/pitch, duty=id==32 ? .09 : .31;
+            float x=u/pitch, w=wu/pitch, duty=id==32 ? .09 : .31;
             float rib=bakedStrip(x,w,duty);
             float shoulders=bakedStrip(x+duty*.5,w,.10)-bakedStrip(x-duty*.5,w,.10);
-            a *= 0.98 + 0.10*rib;
-            N=normalize(N+T*(0.20*shoulders));
+            float fade=1.0-smoothstep(.20,.65,max(w,ws/2.6));
+            float2 cell=float2(floor(x),floor(s/2.6));
+            float h1=bakedHash(cell), h2=bakedHash(cell+float2(17.0,3.0));
+            float3 pan=mix(float3(1.05,1.03,0.99),float3(0.93,0.96,1.02),h1)*(0.95+0.10*h2);
+            float wear=bakedWear(float2(u,s),1.1,0.32,0.07,0.05,5.0);
+            float xlap=bakedStrip(s/2.6,ws/2.6,.03)*fade;
+            a*=mix(float3(1.0),pan*wear,fade)*(0.98+0.10*rib);
+            a=mix(a,a*float3(0.64,0.66,0.68),xlap*0.48);
+            N=normalize(N+T*(0.24*shoulders)+S*(0.12*xlap));
         } else if (id==7) {
-            float lip=bakedStrip(s/.55,ws/.55,.16);
-            a *= 1.0-.12*lip;
-            N=normalize(N+S*(.14*(lip-.16)));
+            float y=s/.55, wy=ws/.55;
+            float lip=bakedStrip(y,wy,.16);
+            float fade=1.0-smoothstep(.18,.58,max(wu/.78,wy));
+            float rowId=floor(y);
+            float bx=u/0.78+0.37*fmod(rowId,2.0)+(bakedSoft(float2(u*4.5,s*1.8))-0.5)*0.28;
+            float2 cell=float2(floor(bx),rowId);
+            float h1=bakedHash(cell), h2=bakedHash(cell+float2(17.0,3.0));
+            float3 palm=mix(float3(1.10,1.02,0.88),float3(0.87,0.86,0.84),h1)*(0.92+0.16*h2);
+            float reeds=0.92+0.14*bakedSoft(float2(u*14.0,s*2.2))-0.07*smoothstep(0.54,0.80,bakedSoft(float2(u,s)*0.45+3.0));
+            float fy=fract(y)-0.5;
+            a*=mix(float3(1.0),palm*reeds,fade);
+            a=mix(a*(1.0-.12*lip),mix(a,a*float3(0.52,0.46,0.37),lip*0.60),fade);
+            N=normalize(N+S*(.18*(lip-.16)+.14*fy*fade)+T*(.12*(bakedSoft(float2(u*12.0,s*2.0))-0.5)*fade));
         } else {
             bool tile=(id==8 || id==66);
             float pitch=id==6 ? .45 : id==64 ? .56 : id==66 ? .60 : .75;
@@ -748,9 +805,24 @@ public nonisolated enum DioramaBakedShader {
                 ridge+=.24*cos(2.0*phase+off)*f; slope+=.42*sin(2.0*phase+off)*f;
             }
             float bh=tile ? .86 : 2.4, duty=tile ? .115 : .07;
-            float lap=bakedStrip(s/bh,ws/bh,duty);
-            a *= (1.0+(tile ? .065 : .045)*ridge)*(1.0-(tile ? .12 : .08)*lap);
-            N=normalize(N+T*((tile ? .26 : .21)*slope)+S*(.10*(lap-duty)));
+            float y=s/bh, wy=ws/bh;
+            float lap=bakedStrip(y,wy,duty);
+            float fade=1.0-smoothstep(.18,.58,max(tile ? w : wu/1.35,wy));
+            float2 cell=float2(floor(tile ? x : u/1.35),floor(y));
+            float h1=bakedHash(cell), h2=bakedHash(cell+float2(17.0,3.0));
+            float3 warmT=tile ? float3(1.11,0.97,0.87) : float3(1.07,1.01,0.94);
+            float3 coolT=tile ? float3(0.85,0.78,0.79) : float3(0.90,0.92,0.97);
+            float3 unit=mix(warmT,coolT,h1)*(0.93+0.14*h2);
+            float wear=tile ? bakedWear(float2(u,s),2.1,0.32,0.09,0.07,9.0)
+                            : (0.95+0.08*bakedSoft(float2(u*1.4,s*0.7))-0.07*smoothstep(0.55,0.82,bakedSoft(float2(u,s)*0.35+6.0)));
+            float sideLap=tile ? 0.0 : bakedStrip(u/1.35,wu/1.35,.03)*fade;
+            float seam=max(lap,sideLap*0.65);
+            a*=mix(float3(1.0),unit*wear,fade)*(1.0+(tile ? .075 : .055)*ridge);
+            float3 lapCol=tile ? a*float3(0.52,0.45,0.41) : a*float3(0.56,0.48,0.44);
+            a=mix(a*(1.0-(tile ? .12 : .08)*lap),mix(a,lapCol,seam*(tile ? 0.62 : 0.55)),fade);
+            float fy=fract(y)-0.5;
+            float cushY=tile ? (1.0-smoothstep(0.32,0.50,abs(fy))) : 1.0;
+            N=normalize(N+T*((tile ? .29 : .24)*slope)+S*((tile ? .15 : .13)*(lap-duty)+(tile ? .16*fy*(1.0-cushY)*fade : 0.0)));
         }
     }
 
