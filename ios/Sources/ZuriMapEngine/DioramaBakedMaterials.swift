@@ -15,27 +15,75 @@ public nonisolated enum DioramaBakedMaterials {
         int id = int(pat + 0.5);
         switch (id) {
         case 1: case 14: {
-            float bh = id == 1 ? 0.8 : 0.9, bw = id == 1 ? 1.7 : 2.0;   // diorama scale
+            // Rusticated plinth / dressed stone blocks: two-hash mineral tint, two-scale stone wear,
+            // pale sandy lime mortar and 4-edge chamfered block cushioning.
+            float bh = id == 1 ? 0.8 : 0.9, bw = id == 1 ? 1.7 : 2.0;
             float row = floor(v / bh), x = u / bw + 0.5 * fmod(row, 2.0);
-            float j = min(abs(v / bh - round(v / bh)) * bh, abs(x - round(x)) * bw);
-            float k = (1.0 - smoothstep(0.03, 0.09, j)) * (id == 1 ? step(v, 3.6) : 1.0);
-            a *= 1.0 - 0.2 * k;
-            N = normalize(N + T * (0.25 * k * sign(sin(x * 6.283)))); break; }
+            float fade = 1.0 - smoothstep(0.08, 0.28, max(fwidth(v / bh), fwidth(x)));
+            float mask = id == 1 ? (1.0 - smoothstep(3.5, 3.7, v)) : 1.0;
+            float2 cell = float2(floor(x), row);
+            float2 f = float2(fract(x), fract(v / bh)) - 0.5;
+            float edge = min((0.5 - abs(f.x)) * bw, (0.5 - abs(f.y)) * bh);
+            float mortar = (1.0 - smoothstep(0.022, 0.068, edge)) * fade * mask;
+            float h1 = bakedHash(cell), h2 = bakedHash(cell + float2(17.0, 3.0));
+            float3 stone = mix(float3(1.07, 1.01, 0.92), float3(0.90, 0.92, 0.96), h1) * (0.93 + 0.14 * h2);
+            float wear = bakedWear(float2(u, v), 1.9, 0.34, 0.09, 0.06, 9.0);
+            a *= mix(float3(1.0), stone * wear, fade * mask);
+            a = mix(a, a * float3(0.72, 0.69, 0.63) + float3(0.05, 0.048, 0.04), mortar * 0.68);
+            N = bakedCushion(N, T, S, f, 0.38 * fade * mask, 0.30, 0.50);
+            break; }
         case 2: {
             float g = atan2(N.x, N.y);
-            a *= 0.9 + 0.1 * cos(g * 20.0); N = normalize(N + T * 0.3 * sin(g * 20.0)); break; }
+            float wear = bakedWear(float2(g * 2.5, v), 1.8, 0.35, 0.07, 0.05, 4.0);
+            a *= (0.90 + 0.10 * cos(g * 20.0)) * wear;
+            N = normalize(N + T * (0.32 * sin(g * 20.0))); break; }
         case 3: case 4: {
+            float bay = floor(u / 2.6), tier = floor(v / 4.4);
             float2 q = float2(fmod(fmod(u, 2.6) + 2.6, 2.6) - 1.3, fmod(fmod(v, 4.4) + 4.4, 4.4) - 0.6);
             float inside = bakedArch(q, 1.5, 2.2, id == 3);
             float rim = bakedArch(q, 1.75, 2.2, id == 3) * (1.0 - inside);
-            a *= inside > 0.0 ? 0.82 : (rim > 0.0 ? 1.07 : 1.0); break; }
+            float h1 = bakedHash(float2(bay, tier)), h2 = bakedHash(float2(bay + 17.0, tier + 3.0));
+            float3 tone = mix(float3(1.04, 1.01, 0.96), float3(0.94, 0.95, 0.98), h1) * (0.96 + 0.08 * h2);
+            float wear = bakedWear(float2(u, v), 1.6, 0.32, 0.07, 0.05, 6.0);
+            a *= tone * wear;
+            a = inside > 0.0 ? a * float3(0.79, 0.80, 0.84) : (rim > 0.0 ? a * float3(1.07, 1.05, 1.01) : a);
+            if (rim > 0.0) {
+                float2 rd = normalize(q - float2(0.0, 1.1) + float2(1e-4));
+                N = normalize(N + (T * rd.x + S * rd.y) * 0.22);
+            }
+            break; }
         case 5: {
-            float2 q = fract(float2(u, v) / 1.4) - 0.5;
-            float d = min(abs(max(abs(q.x), abs(q.y)) - 0.28), abs((abs(q.x) + abs(q.y)) * 0.7071 - 0.28));
-            float k = 1.0 - smoothstep(0.015, 0.04, d);
-            a = a * (1.0 - 0.22 * k) + float3(0.05, 0.08, 0.1) * k; break; }
-        case 63: { // Broad overlapping hand-floated lime coats, without fine pixel grain.
-            a *= 0.965 + 0.065 * bakedSoft(float2(u * 0.78 + v * 0.23, v * 1.7)); break; }
+            // Swahili geometric ceramic mosaic tile: glazed two-hash hue shift, pale lime grout,
+            // inlaid star motif and pillowed ceramic tile bevel.
+            float2 q = float2(u, v) / 1.4;
+            float tf = 1.0 - smoothstep(0.10, 0.34, max(fwidth(q.x), fwidth(q.y)));
+            float2 cell = floor(q), f = fract(q) - 0.5;
+            float d = min(abs(max(abs(f.x), abs(f.y)) - 0.28), abs((abs(f.x) + abs(f.y)) * 0.7071 - 0.28));
+            float star = (1.0 - smoothstep(0.015, 0.04, d)) * tf;
+            float edge = 0.5 - max(abs(f.x), abs(f.y));
+            float grout = (1.0 - smoothstep(0.015, 0.042, edge)) * tf;
+            float h1 = bakedHash(cell), h2 = bakedHash(cell + float2(17.0, 3.0));
+            float3 glaze = mix(float3(1.09, 1.02, 0.92), float3(0.88, 0.94, 1.06), h1) * (0.94 + 0.12 * h2);
+            float wear = bakedWear(float2(u, v), 2.5, 0.40, 0.07, 0.04, 6.0);
+            float3 inlay = a * float3(0.74, 0.82, 0.88) + float3(0.07, 0.10, 0.12);
+            a = mix(a * mix(float3(1.0), glaze * wear, tf), inlay, star * 0.78);
+            a = mix(a, float3(0.55, 0.52, 0.46), grout * 0.72);
+            N = bakedCushion(N, T, S, f, 0.30 * tf, 0.30, 0.50);
+            float2 rdir = f / (length(f) + 1e-4);
+            N = normalize(N + (T * rdir.x + S * rdir.y) * (0.16 * star));
+            break; }
+        case 63: {
+            // Broad overlapping hand-floated lime coats with warm/cool pigment drift and soft float relief.
+            float mf = 1.0 - smoothstep(0.06, 0.22, length(fwidth(float2(u, v))));
+            float swirl = bakedSoft(float2(u * 0.78 + v * 0.23, v * 1.7));
+            float3 coat = mix(float3(1.04, 1.005, 0.955), float3(0.95, 0.96, 0.985), swirl);
+            float wear = bakedWear(float2(u, v), 2.6, 0.34, 0.06, 0.04, 5.0);
+            a *= mix(float3(1.0), coat * wear, mf);
+            float h0 = bakedSoft(float2(u * 1.6 + v * 0.45, v * 2.4));
+            float hx = bakedSoft(float2((u + 0.08) * 1.6 + v * 0.45, v * 2.4));
+            float hy = bakedSoft(float2(u * 1.6 + (v + 0.08) * 0.45, (v + 0.08) * 2.4));
+            N = normalize(N + T * ((h0 - hx) * 0.38 * mf) + S * ((h0 - hy) * 0.38 * mf));
+            break; }
         case 56: {
             // 1930s rendered wall: limewash gone thin, rain streaks from each sill line,
             // and patches of the grey render showing through. Pigment only.
@@ -50,20 +98,29 @@ public nonisolated enum DioramaBakedMaterials {
             a *= 0.96 + 0.06 * bakedNoise(float2(u, v) * 2.0);
             break; }
         case 55: {
-            // Board-formed concrete. Timber shuttering reads as horizontal boards with a
-            // seam between them, a small tone change per board, and the odd tie hole.
+            // Board-formed concrete: staggered timber shuttering boards with per-board warm/cool
+            // batch tint, wood-grain transfer, mineral blotches, cushioned board seams and recessed ties.
             float board = 0.4;
             float row = floor(v / board);
             float fy = fract(v / board);
+            float bx = u / 2.2 + 0.35 * fmod(row, 2.0);
+            float col = floor(bx);
+            float fx = fract(bx) - 0.5;
+            float fade = 1.0 - smoothstep(0.08, 0.28, max(fwidth(v / board), fwidth(bx)));
             float seam = 1.0 - smoothstep(0.01, 0.03, min(fy, 1.0 - fy));
-            float tone = 0.93 + 0.09 * bakedHash(float2(floor(u / 2.2), row));
-            float grain = 0.97 + 0.04 * bakedNoise(float2(u * 2.4, row));
+            float butt = 1.0 - smoothstep(0.008, 0.024, (0.5 - abs(fx)) * 2.2);
+            float joint = max(seam, butt * 0.75) * fade;
+            float h1 = bakedHash(float2(col, row)), h2 = bakedHash(float2(col + 17.0, row + 3.0));
+            float3 castTone = mix(float3(1.06, 1.03, 0.97), float3(0.92, 0.94, 0.97), h1) * (0.93 + 0.14 * h2);
+            float grain = 0.95 + 0.09 * bakedSoft(float2(u * 2.2, v * 11.0 + row * 1.7));
+            float blot = 1.0 - 0.07 * smoothstep(0.52, 0.80, bakedSoft(float2(u, v) * 0.45 + 9.0));
             float2 cell = fract(float2(u / 1.5, v / (board * 5.0))) - 0.5;
-            float tie = 1.0 - smoothstep(0.035, 0.06, length(cell));
-            a *= tone * grain;
-            a = mix(a, a * float3(0.78, 0.77, 0.74), seam * 0.45);
-            a = mix(a, a * 0.62, tie * 0.25);
-            N = normalize(N + S * (seam * 0.12));
+            float tie = (1.0 - smoothstep(0.035, 0.06, length(cell))) * fade;
+            a *= mix(float3(1.0), castTone * (grain * blot), fade);
+            a = mix(a, a * float3(0.66, 0.65, 0.62), joint * 0.62);
+            a = mix(a, a * 0.55, tie * 0.40);
+            N = bakedCushion(N, T, S, float2(fx * 0.45, fy - 0.5), 0.28 * fade, 0.28, 0.50);
+            N = normalize(N - (T * cell.x + S * cell.y) * (tie * 2.2));
             break; }
         case 9: {
             // Bare earth: gentle soft relief and low-contrast patches (no square value-noise cells).
@@ -76,12 +133,40 @@ public nonisolated enum DioramaBakedMaterials {
             break; }
         case 11: a *= fmod(floor(p.x / 5.0) + floor(p.y / 5.0) + 1000.0, 2.0) > 0.5 ? 1.05 : 0.95; break;
         case 13: {
+            // Kiln-fired running-bond brick: warm-russet to plum-brown per-brick hash, weathered
+            // mineral patina, recessed pale lime mortar and 4-edge pillowed bevel on N.
             float row = floor(v / 0.5), x = u / 1.0 + 0.5 * fmod(row, 2.0);
-            float j = min(abs(v / 0.5 - round(v / 0.5)) * 0.5, abs(x - round(x)) * 1.0);
-            float k = 1.0 - smoothstep(0.02, 0.05, j);
-            a *= (1.0 + 0.14 * k) * (0.9 + 0.2 * bakedHash(float2(round(x), row))); break; }
-        case 15: a *= 0.93 + 0.14 * bakedNoise(float2(p.x * 7.0, p.z * 7.0 + p.y * 3.0)); break;
-        case 16: a *= 0.86 + 0.18 * bakedNoise(float2(atan2(N.x, N.y) * 6.0, p.z * 0.8)); break;
+            float fade = 1.0 - smoothstep(0.08, 0.28, max(fwidth(v / 0.5), fwidth(x)));
+            float2 cell = float2(floor(x), row);
+            float2 f = float2(fract(x), fract(v / 0.5)) - 0.5;
+            float edge = min((0.5 - abs(f.x)) * 1.0, (0.5 - abs(f.y)) * 0.5);
+            float mortar = (1.0 - smoothstep(0.014, 0.042, edge)) * fade;
+            float h1 = bakedHash(cell), h2 = bakedHash(cell + float2(17.0, 3.0));
+            float3 kiln = mix(float3(1.12, 0.95, 0.85), float3(0.82, 0.76, 0.80), h1) * (0.91 + 0.18 * h2);
+            float wear = bakedWear(float2(u, v), 2.8, 0.40, 0.09, 0.06, 5.0);
+            a *= mix(float3(1.0), kiln * wear, fade);
+            a = mix(a, float3(0.50, 0.47, 0.42), mortar * 0.72);
+            N = bakedCushion(N, T, S, f, 0.36 * fade, 0.28, 0.50);
+            break; }
+        case 15: {
+            float ff = 1.0 - smoothstep(0.06, 0.22, length(fwidth(p.xy)));
+            float leaf = bakedSoft(float2(p.x * 5.5, p.z * 5.5 + p.y * 2.5));
+            float dapple = bakedSoft(float2(p.x * 1.4, p.y * 1.4 + p.z * 0.8));
+            float3 tint = mix(float3(0.90, 0.96, 0.94), float3(1.09, 1.04, 0.91), leaf * 0.65 + dapple * 0.35);
+            a *= mix(float3(1.0), tint, ff);
+            N = normalize(N + (T * (leaf - 0.5) + S * (dapple - 0.5)) * (0.16 * ff));
+            break; }
+        case 16: {
+            float az = atan2(N.x, N.y);
+            float strip = az * 5.2;
+            float h1 = bakedHash(float2(floor(strip), floor(p.z * 0.7)));
+            float ridge = bakedSoft(float2(strip * 1.6, p.z * 0.9));
+            float3 bark = mix(float3(1.08, 0.98, 0.88), float3(0.84, 0.87, 0.89), h1 * 0.55 + ridge * 0.45);
+            float fissure = 1.0 - smoothstep(0.0, 0.22, abs(fract(strip + (ridge - 0.5) * 0.35) - 0.5));
+            a *= bark * (0.86 + 0.16 * ridge);
+            a = mix(a, a * float3(0.55, 0.50, 0.46), fissure * 0.45);
+            N = normalize(N + T * ((ridge - 0.5) * 0.32));
+            break; }
         case 17: {
             // Pitted coral limestone (2026-11-15, rev 2): triplanar, three fixed world planes blended
             // by the normal. The earlier along-the-face frame was built from the normal's horizontal
@@ -96,23 +181,62 @@ public nonisolated enum DioramaBakedMaterials {
             float3 bump = w.x * float3(0, lx.y, lx.z) + w.y * float3(ly.y, 0, ly.z) + w.z * float3(lz.y, lz.z, 0);
             N = normalize(N + bump); break; }
         case 18: {
-            float row = fract(v / 0.4);
-            float k = 1.0 - smoothstep(0.0, 0.1, min(row, 1.0 - row));
-            a *= (1.0 - 0.18 * k) * (0.92 + 0.14 * bakedNoise(float2(u * 0.6, floor(v / 0.4) * 3.1)));
-            N = normalize(N + float3(0, 0, 1) * 0.25 * (row - 0.5)); break; }
+            // Staggered timber planks with per-plank heartwood/teak variation, stretched grain and bevelled seams.
+            float bh = 0.4;
+            float row = floor(v / bh), fy = fract(v / bh);
+            float bx = u / 2.8 + 0.41 * fmod(row, 3.0);
+            float fade = 1.0 - smoothstep(0.08, 0.28, max(fwidth(v / bh), fwidth(bx)));
+            float col = floor(bx), fx = fract(bx) - 0.5;
+            float lap = 1.0 - smoothstep(0.0, 0.12, min(fy, 1.0 - fy));
+            float butt = 1.0 - smoothstep(0.008, 0.024, (0.5 - abs(fx)) * 2.8);
+            float seam = max(lap, butt * 0.75) * fade;
+            float h1 = bakedHash(float2(col, row)), h2 = bakedHash(float2(col + 17.0, row + 3.0));
+            float3 wood = mix(float3(1.11, 0.99, 0.87), float3(0.85, 0.81, 0.79), h1) * (0.91 + 0.18 * h2);
+            float grain = 0.94 + 0.10 * bakedSoft(float2(u * 0.9, v * 10.0 + row * 3.1))
+                        - 0.06 * smoothstep(0.54, 0.82, bakedSoft(float2(u, v) * 0.38 + 4.0));
+            a *= mix(float3(1.0), wood * grain, fade);
+            a = mix(a, a * float3(0.48, 0.42, 0.36), seam * 0.62);
+            N = normalize(N + S * (0.26 * (fy - 0.5) * fade) + T * (0.18 * fx * (1.0 - smoothstep(0.42, 0.50, abs(fx))) * fade));
+            break; }
         case 19: {
             float g = atan2(N.x, N.y) / 6.2832 * 20.0;
-            float f = fract(g) - 0.5;
-            float k = 1.0 - smoothstep(0.0, 0.06, abs(f));
-            a *= 1.0 - 0.12 * k;
-            N = normalize(N + T * 0.18 * sign(f) * k); break; }
-        case 21: a *= 0.95 + 0.07 * bakedFbm2(float2(u, v) * 0.9) + 0.03 * bakedNoise(float2(u, v) * 6.0); break;
+            float gore = floor(g), f = fract(g) - 0.5;
+            float k = 1.0 - smoothstep(0.0, 0.065, abs(f));
+            float h1 = bakedHash(float2(gore, 3.0));
+            float3 tint = mix(float3(1.04, 1.01, 0.96), float3(0.94, 0.96, 1.00), h1);
+            float wear = bakedWear(float2(g * 0.6, p.z), 1.4, 0.35, 0.07, 0.05, 3.0);
+            a *= tint * wear;
+            a = mix(a, a * float3(0.68, 0.66, 0.64), k * 0.55);
+            float cush = 1.0 - smoothstep(0.32, 0.50, abs(f));
+            N = normalize(N + T * (0.26 * f * (1.0 - cush)));
+            break; }
+        case 21: {
+            // Hand-trowelled Swahili stucco: warm/cool mineral drift, two-scale wear and subtle trowel relief.
+            float mf = 1.0 - smoothstep(0.06, 0.24, length(fwidth(float2(u, v))));
+            float swirl = bakedSoft(float2(u * 0.72 + v * 0.24, v * 1.45 - u * 0.18));
+            float3 tint = mix(float3(1.045, 1.005, 0.95), float3(0.945, 0.955, 0.98), swirl);
+            float wear = bakedWear(float2(u, v), 3.2, 0.32, 0.07, 0.05, 5.1);
+            a *= mix(float3(1.0), tint * wear, mf);
+            float h0 = bakedSoft(float2(u * 1.8 + v * 0.55, v * 2.6));
+            float hx = bakedSoft(float2((u + 0.08) * 1.8 + v * 0.55, v * 2.6));
+            float hy = bakedSoft(float2(u * 1.8 + (v + 0.08) * 0.55, (v + 0.08) * 2.6));
+            N = normalize(N + T * ((h0 - hx) * 0.42 * mf) + S * ((h0 - hy) * 0.42 * mf));
+            break; }
         case 23: {
+            // Cement breeze blocks: warm-grey to cool-ash batch shift, damp wear, sandy grey mortar & chamfered edge.
             float row = floor(v / 0.45), x = u / 0.9 + 0.5 * fmod(row, 2.0);
-            float j = min(abs(v / 0.45 - round(v / 0.45)) * 0.45, abs(x - round(x)) * 0.9);
-            float bf = 1.0 - smoothstep(0.05, 0.16, max(fwidth(v / 0.45), fwidth(x)));
-            float k = (1.0 - smoothstep(0.02, 0.05, j)) * bf + 0.07 * (1.0 - bf);
-            a *= (1.0 - 0.2 * k) * mix(0.99, 0.88 + 0.22 * bakedHash(float2(round(x), row)), bf); break; }
+            float bf = 1.0 - smoothstep(0.06, 0.22, max(fwidth(v / 0.45), fwidth(x)));
+            float2 cell = float2(floor(x), row);
+            float2 f = float2(fract(x), fract(v / 0.45)) - 0.5;
+            float edge = min((0.5 - abs(f.x)) * 0.9, (0.5 - abs(f.y)) * 0.45);
+            float mortar = (1.0 - smoothstep(0.015, 0.044, edge)) * bf + 0.06 * (1.0 - bf);
+            float h1 = bakedHash(cell), h2 = bakedHash(cell + float2(17.0, 3.0));
+            float3 blk = mix(float3(1.05, 1.03, 0.98), float3(0.92, 0.94, 0.98), h1) * (0.91 + 0.18 * h2);
+            float wear = bakedWear(float2(u, v), 3.0, 0.42, 0.10, 0.07, 6.0);
+            a *= mix(float3(0.99), blk * wear, bf);
+            a = mix(a, a * float3(0.74, 0.72, 0.69) + float3(0.05, 0.05, 0.045), mortar * 0.72);
+            N = bakedCushion(N, T, S, f, 0.30 * bf, 0.31, 0.50);
+            break; }
         case 24: {
             // Mullions only: the floor slab bands are real geometry at the tower's own floor height
             // (a 4 m shader transom beside them read as doubled lines).
@@ -133,13 +257,33 @@ public nonisolated enum DioramaBakedMaterials {
             N = normalize(N + float3((bakedNoise(p.xy * 3.1) - 0.5), (bakedNoise(p.xy * 3.1 + 7.3) - 0.5), 0.0) * (0.09 * gf));
             break; }
         case 28: {
+            // Sidewalk & courtyard pavers (Slipway terracotta sister): warm-buff to cool-stone
+            // two-hash slab tint, two-scale foot-traffic wear, recessed sandy grout & pillowed bevel.
             float row = floor(p.y / 0.8), x = p.x / 1.2 + 0.5 * fmod(row, 2.0);
-            float j = min(abs(p.y / 0.8 - round(p.y / 0.8)) * 0.8, abs(x - round(x)) * 1.2);
-            a *= (1.0 - 0.16 * (1.0 - smoothstep(0.02, 0.05, j))) * (0.94 + 0.12 * bakedHash(float2(round(x), row))); break; }
+            float pf = 1.0 - smoothstep(0.08, 0.28, max(fwidth(p.y / 0.8), fwidth(x)));
+            float2 cell = float2(floor(x), row);
+            float2 f = float2(fract(x), fract(p.y / 0.8)) - 0.5;
+            float edge = min((0.5 - abs(f.x)) * 1.2, (0.5 - abs(f.y)) * 0.8);
+            float grout = (1.0 - smoothstep(0.016, 0.044, edge)) * pf;
+            float h1 = bakedHash(cell), h2 = bakedHash(cell + float2(17.0, 3.0));
+            float3 slab = mix(float3(1.07, 1.02, 0.94), float3(0.92, 0.94, 0.98), h1) * (0.93 + 0.14 * h2);
+            float wear = bakedWear(p.xy, 2.4, 0.38, 0.09, 0.06, 7.0);
+            a *= mix(float3(1.0), slab * wear, pf);
+            a = mix(a, a * float3(0.62, 0.59, 0.53) + float3(0.07, 0.065, 0.055), grout * 0.72);
+            N = bakedCushion(N, float3(1, 0, 0), float3(0, 1, 0), f, 0.34 * pf, 0.30, 0.50);
+            break; }
         case 29: {
-            float r = sin(p.x * 1.7 + p.y * 0.9 + bakedNoise(p.xy * 0.3) * 4.0);
-            N = normalize(N + float3(r * 0.05, r * 0.03, 0));
-            a *= 0.96 + 0.06 * bakedNoise(p.xy * 6.0); break; }
+            // Wind-rippled coral sand: warm crest / cool trough tint shift, fine shell grain & smooth ripple normal.
+            float sf = 1.0 - smoothstep(0.08, 0.30, length(fwidth(p.xy)));
+            float warp = bakedSoft(p.xy * 0.45) * 3.2;
+            float ph = p.x * 3.6 + p.y * 1.6 + warp;
+            float crest = smoothstep(-0.5, 0.7, sin(ph));
+            float3 tint = mix(float3(0.95, 0.93, 0.91), float3(1.05, 1.02, 0.97), crest);
+            float grain = bakedWear(p.xy, 6.5, 0.35, 0.08, 0.04, 5.0);
+            a *= mix(float3(1.0), tint * grain, sf);
+            float drip = cos(ph) * sf;
+            N = normalize(N + float3(0.08 * drip, 0.036 * drip, 0.0));
+            break; }
         case 30: {
             // Golf play, told apart by the mapped colour (green brightest, then tee, then fairway):
             // fairways in broad soft mowing bands with a faint cross-cut, tees in a tight checker,
@@ -159,24 +303,41 @@ public nonisolated enum DioramaBakedMaterials {
                 a *= (0.93 + 0.12 * smoothstep(-0.25, 0.25, st)) * (0.985 + 0.03 * smoothstep(-0.25, 0.25, xcut)) * grain;
             }
             break; }
-        case 31: a *= 0.97 + 0.04 * sin(p.x * 6.0 + p.y * 2.0); break;
-        case 35: a *= sin(v * 7.0) > 0.0 ? 1.0 : 0.88; break;
+        case 31: {
+            float bf = 1.0 - smoothstep(0.08, 0.30, length(fwidth(p.xy)));
+            float ph = p.x * 6.0 + p.y * 2.0;
+            float crest = smoothstep(-0.5, 0.6, sin(ph));
+            float3 tint = mix(float3(0.96, 0.94, 0.92), float3(1.04, 1.02, 0.98), crest);
+            a *= mix(float3(1.0), tint * (0.97 + 0.06 * bakedSoft(p.xy * 5.0)), bf);
+            N = normalize(N + float3(0.07 * cos(ph) * bf, 0.024 * cos(ph) * bf, 0.0));
+            break; }
+        case 35: {
+            // Stadium seating tiers: smooth anti-aliased riser/tread seam, subtle sun-baked seat block variation.
+            float row = v / 0.9;
+            float sf = 1.0 - smoothstep(0.10, 0.34, fwidth(row));
+            float fy = fract(row) - 0.5;
+            float riser = (1.0 - smoothstep(0.04, 0.14, abs(fy + 0.35))) * sf;
+            float h1 = bakedHash(float2(floor(u / 0.55), floor(row)));
+            float3 seat = mix(float3(1.05, 1.01, 0.95), float3(0.93, 0.95, 0.99), h1);
+            a *= mix(float3(0.96), seat * (1.0 - 0.18 * riser), sf);
+            N = normalize(N + S * (0.20 * (fy - 0.15) * sf));
+            break; }
         case 41: {
             // Terracotta tiles (the Slipway's courtyard paving): 42 cm square clay tiles in a running
             // grid, each its own fired shade (warm orange to dusky rose), pale lime grout, soft wear and
             // a slight cushion on every tile so low sun picks out the grid.
             float2 q = p.xy / 0.8;   // diorama scale (life 0.42 m)
-            float2 id = floor(q), f = fract(q) - 0.5;
+            float tf = 1.0 - smoothstep(0.12, 0.38, max(fwidth(q.x), fwidth(q.y)));
+            float2 cell = floor(q), f = fract(q) - 0.5;
             float edge = 0.5 - max(abs(f.x), abs(f.y));
-            float grout = 1.0 - smoothstep(0.018, 0.045, edge);
-            float h = bakedHash(id), h2 = bakedHash(id + float2(17.0, 3.0));
+            float grout = (1.0 - smoothstep(0.018, 0.045, edge)) * tf;
+            float h = bakedHash(cell), h2 = bakedHash(cell + float2(17.0, 3.0));
             float3 fired = mix(float3(1.10, 0.96, 0.86), float3(0.84, 0.74, 0.76), h);
             fired *= 0.93 + 0.14 * h2;
-            float wear = 0.94 + 0.1 * bakedNoise(p.xy * 2.7) - 0.06 * smoothstep(0.55, 0.8, bakedNoise(p.xy * 0.35 + 9.0));
-            a = a * fired * wear;
+            float wear = 0.94 + 0.1 * bakedSoft(p.xy * 2.7) - 0.06 * smoothstep(0.55, 0.8, bakedSoft(p.xy * 0.35 + 9.0));
+            a *= mix(float3(0.96, 0.86, 0.82), fired * wear, tf);
             a = mix(a, float3(0.52, 0.47, 0.40), grout * 0.75);
-            float cushion = 1.0 - smoothstep(0.30, 0.5, max(abs(f.x), abs(f.y)));
-            N = normalize(N + float3(f * 0.35 * (1.0 - cushion), 0.0));
+            N = bakedCushion(N, float3(1, 0, 0), float3(0, 1, 0), f, 0.35 * tf, 0.30, 0.50);
             break; }
         case 43: {
             // Weathered render at diorama scale (Kariakoo): sun-faded blotches metres across, rain
@@ -199,25 +360,34 @@ public nonisolated enum DioramaBakedMaterials {
             a *= 0.93 + 0.1 * bakedNoise(float2(u, v) * 2.2);
             break; }
         case 44: {
-            // Limestone ashlar (skill pattern 39, remapped: 39 is the Morocco LED strip here).
+            // Cut coral-limestone ashlar: two-hash warm ivory / cool stone tint, fossiliferous veining,
+            // hairline pale lime mortar and crisp 4-edge chamfered ashlar bevel.
             float2 uv = float2(u, v);
             float row = floor(uv.y / 0.75);
             float x = uv.x / 1.5 + 0.37 * fmod(row, 3.0);
-            float j = min(abs(uv.y / 0.75 - round(uv.y / 0.75)) * 0.75, abs(x - round(x)) * 1.5);
-            float k = 1.0 - smoothstep(0.006, 0.028, j);
-            float h = bakedHash(float2(floor(x), row));
-            float fade = saturate(1.0 - length(fwidth(uv)) * 4.0);
-            a *= (0.95 + 0.075 * h) * (0.955 + 0.07 * bakedFbm2(uv * 0.32 + float2(floor(x) * 3.1, row * 1.7)));
-            a *= 1.0 - 0.09 * k * fade;
-            N = normalize(N + T * (0.18 * k * fade * sign(sin(x * 6.2831853))));
+            float fade = 1.0 - smoothstep(0.06, 0.24, max(fwidth(uv.y / 0.75), fwidth(x)));
+            float2 cell = float2(floor(x), row);
+            float2 f = float2(fract(x), fract(uv.y / 0.75)) - 0.5;
+            float edge = min((0.5 - abs(f.x)) * 1.5, (0.5 - abs(f.y)) * 0.75);
+            float mortar = (1.0 - smoothstep(0.008, 0.032, edge)) * fade;
+            float h1 = bakedHash(cell), h2 = bakedHash(cell + float2(17.0, 3.0));
+            float3 ashlar = mix(float3(1.05, 1.01, 0.94), float3(0.93, 0.94, 0.97), h1) * (0.95 + 0.10 * h2);
+            float vein = 0.96 + 0.08 * bakedSoft(uv * 1.8 + float2(cell.x * 2.1, cell.y * 1.3))
+                       - 0.05 * smoothstep(0.55, 0.82, bakedSoft(uv * 0.35 + 4.0));
+            a *= mix(float3(1.0), ashlar * vein, fade);
+            a = mix(a, a * float3(0.76, 0.74, 0.68) + float3(0.06, 0.058, 0.05), mortar * 0.62);
+            N = bakedCushion(N, T, S, f, 0.28 * fade, 0.34, 0.50);
             break; }
         case 45: {
-            // Louvre blades (skill pattern 40, remapped: 40 is the Airtel sign here).
+            // Architectural louvre blades: per-blade subtle tone, smooth anti-aliased shadow gap & sloped blade normal.
             float2 uv = float2(u, v);
-            float ph = uv.y * 6.2831853 / 0.32;
-            float fade = saturate(1.0 - length(fwidth(uv)) * 3.0);
-            float gap = step(-0.35, cos(ph));
-            a *= mix(0.93, 0.86 + 0.14 * gap, fade);
+            float y = uv.y / 0.32;
+            float fade = 1.0 - smoothstep(0.14, 0.42, fwidth(y));
+            float ph = y * 6.2831853;
+            float gap = smoothstep(-0.45, -0.15, cos(ph));
+            float h1 = bakedHash(float2(floor(uv.x / 1.8), floor(y)));
+            float3 blade = mix(float3(1.04, 1.02, 0.98), float3(0.94, 0.96, 1.00), h1);
+            a *= mix(float3(0.93), blade * (0.82 + 0.20 * gap), fade);
             N = normalize(N + S * (0.38 * sin(ph) * fade));
             break; }
         case 42: {
@@ -242,75 +412,128 @@ public nonisolated enum DioramaBakedMaterials {
             a = c * shade;
             break; }
         case 36: {
-            float m = max(abs(fract(u / 1.5) - 0.5), abs(fract(v / 0.75) - 0.5));
-            // Clean panel grid lines without per-tile tone hash, fading to their mean before they alias.
-            float gf = 1.0 - smoothstep(0.06, 0.2, max(fwidth(u / 1.5), fwidth(v / 0.75)));
-            float gl = (1.0 - smoothstep(0.0, 0.04, 0.5 - m)) * gf + 0.1 * (1.0 - gf);
-            a *= 1.0 - 0.14 * gl; break; }
+            // Architectural composite/ceramic cladding panels: restrained anodised batch variation,
+            // rain-wash patina, recessed charcoal shadow-gap gaskets and bevelled panel-edge return.
+            float2 q = float2(u / 1.5, v / 0.75);
+            float gf = 1.0 - smoothstep(0.06, 0.22, max(fwidth(q.x), fwidth(q.y)));
+            float2 cell = floor(q), f = fract(q) - 0.5;
+            float edge = min((0.5 - abs(f.x)) * 1.5, (0.5 - abs(f.y)) * 0.75);
+            float gasket = (1.0 - smoothstep(0.012, 0.036, edge)) * gf + 0.05 * (1.0 - gf);
+            float h1 = bakedHash(cell), h2 = bakedHash(cell + float2(17.0, 3.0));
+            float3 panel = mix(float3(1.03, 1.01, 0.98), float3(0.96, 0.98, 1.02), h1) * (0.97 + 0.06 * h2);
+            float wash = 0.98 + 0.04 * bakedSoft(float2(u * 0.9, v * 0.35));
+            a *= mix(float3(1.0), panel * wash, gf);
+            a = mix(a, a * float3(0.36, 0.37, 0.39), gasket * 0.75);
+            N = bakedCushion(N, T, S, f, 0.24 * gf, 0.36, 0.50);
+            break; }
         case 74: {
-            // Architectural vertical fluted concrete with subtle horizontal lift joints every 2.8 m.
+            // Architectural vertical fluted concrete: per-pour bay/lift tint, mineral patina,
+            // crisp chamfered horizontal pour-joints and deeper concave-flute normal curvature.
             float fu = u / 0.34;
             float ff = 1.0 - smoothstep(0.14, 0.45, fwidth(fu));
             float flute = cos(fu * 6.2831853);
-            float lift = 1.0 - smoothstep(0.015, 0.05, abs(v / 2.8 - round(v / 2.8)) * 2.8);
-            float lf = 1.0 - smoothstep(0.04, 0.18, fwidth(v / 2.8));
-            a *= (0.96 + 0.055 * flute * ff) * (1.0 - 0.11 * lift * lf) * (0.96 + 0.06 * bakedSoft(float2(u, v) * 0.45));
-            N = normalize(N + T * (0.24 * sin(fu * 6.2831853) * ff));
+            float lift = 1.0 - smoothstep(0.015, 0.05, abs(v / 2.2 - round(v / 2.2)) * 2.2);
+            float lf = 1.0 - smoothstep(0.04, 0.20, fwidth(v / 2.2));
+            float2 cell = float2(floor(u / 1.7), floor(v / 2.2));
+            float h1 = bakedHash(cell), h2 = bakedHash(cell + float2(17.0, 3.0));
+            float3 pour = mix(float3(1.05, 1.02, 0.97), float3(0.93, 0.95, 0.98), h1) * (0.95 + 0.10 * h2);
+            float wear = bakedWear(float2(u, v), 2.4, 0.42, 0.08, 0.06, 7.0);
+            float fy = fract(v / 2.2) - 0.5;
+            a *= mix(float3(1.0), pour * wear, lf) * (0.95 + 0.075 * flute * ff);
+            a = mix(a, a * float3(0.70, 0.68, 0.64), lift * lf * 0.65);
+            N = normalize(N + T * (0.34 * sin(fu * 6.2831853) * ff)
+                            + S * (0.24 * fy * (1.0 - smoothstep(0.42, 0.50, abs(fy))) * lf));
             break; }
         case 75: {
-            // Swahili coastal coral-ragstone masonry: coursed porous warm stone blocks + pale lime mortar.
+            // Swahili coastal coral-ragstone masonry: warm honey-ochre to chalky bone-grey two-hash stone
+            // tint, porous coral weathering, generous hand-trowelled pale lime mortar and rounded stone cushion.
             float bh = 0.52, bw = 1.05;
             float row = floor(v / bh);
             float shift = 0.43 * fmod(row, 3.0) + 0.15 * bakedHash(float2(row, 1.7));
             float x = u / bw + shift;
-            float j = min(abs(v / bh - round(v / bh)) * bh, abs(x - round(x)) * bw);
             float fade = 1.0 - smoothstep(0.08, 0.28, max(fwidth(v / bh), fwidth(x)));
-            float mortar = (1.0 - smoothstep(0.018, 0.052, j)) * fade;
-            float stoneTone = 0.91 + 0.16 * bakedHash(float2(round(x), row));
-            float pores = 0.96 + 0.08 * bakedSoft(float2(u, v) * 2.4);
-            a = mix(a * stoneTone * pores, a * float3(1.06, 1.04, 0.99), mortar * 0.55);
-            N = normalize(N + T * (0.19 * mortar * sign(sin(x * 6.2831853))) + S * (0.14 * mortar * sign(sin(v / bh * 6.2831853))));
+            float2 cell = float2(floor(x), row);
+            float2 f = float2(fract(x), fract(v / bh)) - 0.5;
+            float wob = (bakedSoft(float2(u, v) * 3.1) - 0.5) * 0.014;
+            float edge = min((0.5 - abs(f.x)) * bw, (0.5 - abs(f.y)) * bh) + wob;
+            float mortar = (1.0 - smoothstep(0.020, 0.056, edge)) * fade;
+            float h1 = bakedHash(cell), h2 = bakedHash(cell + float2(17.0, 3.0));
+            float3 coral = mix(float3(1.10, 1.00, 0.87), float3(0.87, 0.89, 0.91), h1) * (0.91 + 0.18 * h2);
+            float pores = bakedWear(float2(u, v), 3.2, 0.45, 0.11, 0.07, 8.0);
+            a *= mix(float3(1.0), coral * pores, fade);
+            a = mix(a, float3(0.62, 0.59, 0.52), mortar * 0.70);
+            N = bakedCushion(N, T, S, f, 0.38 * fade, 0.26, 0.50);
             break; }
         case 76: {
-            // Ventilated tropical concrete breeze-block screen: crisp geometric diamond apertures.
+            // Ventilated tropical concrete breeze-block screen: per-block cast tone, dusty weathering,
+            // pale lime mortar joints, pillowed block rims and bevelled diamond aperture walls.
             float2 q = float2(u, v) / 0.44;
             float bf = 1.0 - smoothstep(0.10, 0.34, max(fwidth(q.x), fwidth(q.y)));
-            float2 f = fract(q) - 0.5;
+            float2 cell = floor(q), f = fract(q) - 0.5;
             float d = abs(f.x) + abs(f.y);
             float hole = (1.0 - smoothstep(0.22, 0.31, d)) * bf;
-            float rib = smoothstep(0.32, 0.46, max(abs(f.x), abs(f.y))) * bf;
-            a *= mix(0.95, 1.0 - 0.42 * hole + 0.05 * rib, bf);
-            N = normalize(N + T * (0.22 * sign(f.x) * hole) + S * (0.22 * sign(f.y) * hole));
+            float edge = 0.5 - max(abs(f.x), abs(f.y));
+            float mortar = (1.0 - smoothstep(0.018, 0.048, edge)) * bf;
+            float h1 = bakedHash(cell), h2 = bakedHash(cell + float2(17.0, 3.0));
+            float3 castTone = mix(float3(1.06, 1.02, 0.96), float3(0.92, 0.94, 0.97), h1) * (0.94 + 0.12 * h2);
+            float wear = bakedWear(float2(u, v), 2.8, 0.45, 0.08, 0.06, 5.0);
+            float bevelIn = smoothstep(0.18, 0.32, d) * (1.0 - smoothstep(0.32, 0.40, d)) * bf;
+            a *= mix(float3(0.95), castTone * wear, bf);
+            a = mix(a, a * float3(0.40, 0.39, 0.37), hole * 0.85);
+            a = mix(a, float3(0.56, 0.53, 0.47), mortar * 0.65);
+            N = bakedCushion(N, T, S, f, 0.30 * bf, 0.34, 0.50);
+            N = normalize(N - (T * sign(f.x) + S * sign(f.y)) * (0.34 * bevelIn));
             break; }
         case 77: {
-            // Lapped horizontal coastal hardwood siding with bevelled shadow lines and subtle grain.
+            // Lapped horizontal coastal hardwood siding: staggered individual planks, per-plank heartwood/teak
+            // two-hash hue shift, stretched grain, weathered patina and contoured bevelled shadow laps.
             float bh = 0.28;
-            float row = floor(v / bh);
-            float fy = fract(v / bh);
-            float bf = 1.0 - smoothstep(0.12, 0.38, fwidth(v / bh));
-            float lap = (1.0 - smoothstep(0.0, 0.16, fy)) * bf;
-            float grain = 0.95 + 0.09 * bakedSoft(float2(u * 0.45, row * 2.7));
-            a *= grain * (1.0 - 0.19 * lap);
-            N = normalize(N + S * (0.20 * (fy - 0.5) * bf));
+            float row = floor(v / bh), fy = fract(v / bh);
+            float bx = u / 2.4 + 0.41 * fmod(row, 3.0);
+            float bf = 1.0 - smoothstep(0.12, 0.38, max(fwidth(v / bh), fwidth(bx)));
+            float col = floor(bx), fx = fract(bx) - 0.5;
+            float lap = 1.0 - smoothstep(0.0, 0.16, fy);
+            float butt = 1.0 - smoothstep(0.008, 0.022, (0.5 - abs(fx)) * 2.4);
+            float seam = max(lap, butt * 0.75) * bf;
+            float h1 = bakedHash(float2(col, row)), h2 = bakedHash(float2(col + 17.0, row + 3.0));
+            float3 wood = mix(float3(1.12, 0.99, 0.86), float3(0.84, 0.80, 0.78), h1) * (0.91 + 0.18 * h2);
+            float grain = 0.94 + 0.10 * bakedSoft(float2(u * 1.1, v * 14.0 + row * 3.1))
+                        - 0.06 * smoothstep(0.54, 0.82, bakedSoft(float2(u, v) * 0.4 + 4.0));
+            a *= mix(float3(1.0), wood * grain, bf);
+            a = mix(a, a * float3(0.48, 0.42, 0.36), seam * 0.65);
+            N = normalize(N + S * ((0.28 * (fy - 0.5) - 0.22 * lap) * bf)
+                            + T * (0.18 * fx * (1.0 - smoothstep(0.42, 0.50, abs(fx))) * bf));
             break; }
         case 78: {
-            // Glazed architectural ceramic facade tiles with fine grout and gentle kiln tint variation.
+            // Glazed architectural ceramic facade tiles: kiln-fired two-hash glaze shift, fine glaze wear,
+            // crisp pale grout and glossy 4-edge pillowed bevel catching specular glints.
             float2 q = float2(u / 0.48, v / 0.24);
             float tf = 1.0 - smoothstep(0.12, 0.35, max(fwidth(q.x), fwidth(q.y)));
-            float2 id = floor(q), f = fract(q) - 0.5;
+            float2 cell = floor(q), f = fract(q) - 0.5;
             float edge = 0.5 - max(abs(f.x), abs(f.y));
-            float grout = (1.0 - smoothstep(0.025, 0.07, edge)) * tf;
-            float tint = 0.94 + 0.11 * bakedHash(id);
-            a = mix(a * mix(1.0, tint, tf), a * 0.84 + float3(0.08), grout * 0.65);
+            float grout = (1.0 - smoothstep(0.018, 0.048, edge)) * tf;
+            float h1 = bakedHash(cell), h2 = bakedHash(cell + float2(17.0, 3.0));
+            float3 glaze = mix(float3(1.10, 1.03, 0.94), float3(0.88, 0.95, 1.06), h1) * (0.93 + 0.14 * h2);
+            float wear = bakedWear(float2(u, v), 3.4, 0.50, 0.07, 0.04, 3.0);
+            a *= mix(float3(1.0), glaze * wear, tf);
+            a = mix(a, float3(0.56, 0.55, 0.52), grout * 0.60);
+            N = bakedCushion(N, T, S, f, 0.36 * tf, 0.28, 0.50);
             break; }
         case 79: {
-            // Banded architectural limewash stucco: clean horizontal rustication grooves every 0.95 m.
+            // Banded architectural limewash stucco: per-course subtle warm/cool limewash batch shift,
+            // two-scale hand-trowelled wear, recessed groove tint and smooth chamfered V-groove bevel.
             float bh = 0.95;
-            float gf = 1.0 - smoothstep(0.06, 0.22, fwidth(v / bh));
+            float gf = 1.0 - smoothstep(0.06, 0.24, fwidth(v / bh));
+            float row = floor(v / bh), fy = fract(v / bh) - 0.5;
             float groove = (1.0 - smoothstep(0.014, 0.042, abs(v / bh - round(v / bh)) * bh)) * gf;
-            float coat = 0.96 + 0.07 * bakedSoft(float2(u * 0.7 + v * 0.2, v * 1.4));
-            a *= coat * (1.0 - 0.16 * groove);
-            N = normalize(N + S * (0.20 * groove * sign(sin(v / bh * 6.2831853))));
+            float h1 = bakedHash(float2(0.0, row)), h2 = bakedHash(float2(17.0, row + 3.0));
+            float3 band = mix(float3(1.05, 1.01, 0.95), float3(0.94, 0.95, 0.98), h1) * (0.96 + 0.08 * h2);
+            float coat = 0.95 + 0.09 * bakedSoft(float2(u * 0.8 + v * 0.22, v * 1.5))
+                       - 0.05 * smoothstep(0.55, 0.82, bakedSoft(float2(u, v) * 0.35 + 8.0));
+            a *= mix(float3(1.0), band * coat, gf);
+            a = mix(a, a * float3(0.66, 0.63, 0.58), groove * 0.68);
+            float cush = 1.0 - smoothstep(0.36, 0.50, abs(fy));
+            N = normalize(N + S * (0.34 * fy * (1.0 - cush) * gf));
             break; }
         default: break;
         }
