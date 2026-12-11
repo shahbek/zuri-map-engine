@@ -8,7 +8,7 @@ public nonisolated enum DioramaBakedMaterials {
         bool richWall = pat >= 74.0 && pat <= 79.0;
         if (pat < 0.5 || pat == 12.0 || pat == 25.0 || pat == 26.0 || (pat >= 33.0 && pat <= 34.0) || (pat >= 37.0 && !richWall && pat != 41.0 && pat != 42.0 && pat != 43.0 && pat != 44.0 && pat != 45.0 && pat != 63.0 && !(darWall && (pat == 55.0 || pat == 56.0)))) return;
         float3 T = abs(F.z) > 0.999 ? float3(1, 0, 0) : normalize(cross(float3(0, 0, 1), F));
-        float u = dot(p, T);
+        float u = bev.y > 0.0 ? bev.x : dot(p, T);
         float v = bev.y > 0.0 ? bev.w : p.z;
         float3 S = cross(F, T);
         float s = dot(p, S);
