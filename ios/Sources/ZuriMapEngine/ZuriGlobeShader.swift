@@ -943,10 +943,12 @@ nonisolated extension ZuriGlobeRenderer {
                 albedo = mix(albedo, float3(0.36, 0.37, 0.25), noPaint * moorBelt * 0.65);
             }
         }
-        // Keep physical mountain normals expressive at close zooms (use a readable relief gain so
-        // real 1:1 mountain slopes ~20-40 deg sculpt cleanly in directional sunlight).
-        float normalGain = max(liftT, 0.14 * tzDemW);
-        Ng = normalize(float3(slopeXY * normalGain, 1.0));
+        // Keep physical mountain normals expressive at close and mid zooms so northern Tanzania's
+        // volcanic peaks (Kilimanjaro, Meru, Ngorongoro, Usambara) read as sculpted ridges rather than
+        // smooth domes, with subtle radial gully relief from `tzFlow`.
+        float normalGain = max(liftT, 0.28 * tzDemW);
+        float ridgeCrisp = (tzFlow - 0.35) * 0.24 * tzDemW * smoothstep(0.18, 0.45, high);
+        Ng = normalize(float3(slopeXY * normalGain * (1.0 + ridgeCrisp), 1.0));
         float steep = length(slopeXY) * mix(1.0, 0.14, tzDemW);
         float desert = smoothstep(0.72, 0.88, bm.r) * (1.0 - bm.g) * (1.0 - tzPlainMask);
         float rockNoise = zwNoise(gq * 2.0 + 5.0) - 0.5;
@@ -1082,10 +1084,11 @@ nonisolated extension ZuriGlobeRenderer {
         float snowLine = 0.61 - 0.46 * smoothstep(18.0, 60.0, abs(lat)) + 0.12 * smoothstep(0.45, 0.80, bm.r);
         float snowBreakup = (zwNoise(P * 0.004 + float2(5.2, -3.8)) - 0.5) * 0.035 * tzDemW;
         float snowCap = smoothstep(snowLine, snowLine + 0.06, high - hollow * 0.14 + rockNoise * 0.02 + snowBreakup) * wild;
+        // Crisp Kibo glacier cap inside Tanzania (high > 0.605; Meru peaks at 0.530 so stays snow-free).
+        float kiboSnow = smoothstep(0.605, 0.645, high - hollow * 0.10 + snowBreakup) * tzDemW * wild;
         float sw = max(fwidth(bm.g) * 1.5, 0.06);
-        // Inside Tanzania the biome paint already holds Kibo's ice (and only Kibo's).
-        float snow = max(smoothstep(0.5 - sw, 0.5 + sw, bm.g) * (1.0 - tzPlainMask), snowCap) * (1.0 - tzPaint);
-        albedo = mix(albedo, float3(0.93, 0.95, 0.98), snow);
+        float snow = max(max(smoothstep(0.5 - sw, 0.5 + sw, bm.g) * (1.0 - tzPlainMask), snowCap) * (1.0 - tzPaint), kiboSnow);
+        albedo = mix(albedo, float3(0.95, 0.97, 1.00), snow);
         // Subtle natural variation so wide biomes are never one flat colour: three broad octaves of
         // smooth noise (about 25, 8 and 3 km) at a few percent, with a faint green / ochre drift; the
         // finest fades out long before it could read as grain.
@@ -1362,27 +1365,29 @@ nonisolated extension ZuriGlobeRenderer {
         return o;
     }
 
-    // Ivory crests, sky-blue crevices, a silver rim against space, dimmed past the terminator.
+    // Ivory crests, cool sky-blue crevices and soft translucent silhouettes, dimmed past the terminator.
     fragment float4 zuriPuffFragment(PuffOut in [[stage_in]], constant GlobeUniforms &u [[buffer(0)]]) {
         if (in.visible < 0.0) discard_fragment();
         bool night = u.mercator.w > 0.5;
         float3 L = normalize(u.light.xyz);
         float3 N = normalize(in.normal);
         float3 V = normalize(u.eye.xyz - in.local);
-        float wrap = saturate((dot(N, L) + 0.35) / 1.35);
+        float wrap = saturate((dot(N, L) + 0.18) / 1.18);
         float day = smoothstep(-0.12, 0.30, in.day);
-        float3 crest = night ? float3(0.78, 0.76, 0.90) : float3(1.0, 0.985, 0.95);
-        float3 crevice = night ? float3(0.30, 0.32, 0.50) : float3(0.62, 0.74, 0.92);
-        float3 belly = night ? float3(0.40, 0.38, 0.56) : float3(0.80, 0.84, 0.93);
-        float cav = smoothstep(0.15, 0.85, in.ao);
-        float3 colour = mix(crevice, crest, cav * (0.35 + 0.65 * wrap));
-        colour = mix(belly * (0.85 + 0.15 * wrap), colour, smoothstep(0.0, 0.35, in.height + wrap * 0.25));
-        // A soft sun-lit sheen on the crests (subsurface glow), silver at the silhouette.
-        float sheen = pow(saturate(dot(reflect(-L, N), V)), 6.0) * 0.12 * cav;
-        float rim = pow(1.0 - saturate(abs(dot(N, V))), 3.0);
-        colour += float3(1.0, 0.97, 0.92) * sheen + (night ? NIGHT_HALO * 0.30 : float3(0.86, 0.90, 0.96) * 0.30) * rim;
-        colour *= mix(night ? 0.55 : 0.32, 1.0, day);
-        float alpha = u.screen.w * smoothstep(0.0, 0.01, in.visible);
+        float3 crest = night ? float3(0.76, 0.74, 0.88) : float3(1.0, 0.985, 0.95);
+        float3 crevice = night ? float3(0.24, 0.27, 0.44) : float3(0.48, 0.60, 0.80);
+        float3 belly = night ? float3(0.32, 0.32, 0.48) : float3(0.56, 0.66, 0.82);
+        float cav = smoothstep(0.12, 0.88, in.ao);
+        float3 colour = mix(crevice, crest, cav * (0.22 + 0.78 * wrap));
+        colour = mix(belly * (0.78 + 0.22 * wrap), colour, smoothstep(0.02, 0.45, in.height + wrap * 0.22));
+        // Soft sun-lit forward scattering on the crests and silver-blue rim.
+        float sheen = pow(saturate(dot(reflect(-L, N), V)), 6.0) * 0.14 * cav;
+        float ndv = saturate(abs(dot(N, V)));
+        float rim = pow(1.0 - ndv, 2.5);
+        colour += float3(1.0, 0.97, 0.92) * sheen + (night ? NIGHT_HALO * 0.28 : float3(0.84, 0.90, 0.98) * 0.28) * rim;
+        colour *= mix(night ? 0.52 : 0.30, 1.0, day);
+        float edgeSoft = smoothstep(0.05, 0.42, ndv);
+        float alpha = u.screen.w * smoothstep(0.0, 0.01, in.visible) * edgeSoft * 0.92;
         return float4(colour, alpha);
     }
 
