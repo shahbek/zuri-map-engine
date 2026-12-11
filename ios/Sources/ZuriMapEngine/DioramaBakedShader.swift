@@ -1287,6 +1287,37 @@ public nonisolated enum DioramaBakedShader {
             n = normalize(n - ab * 0.10);
             // Satin tarmac: worn tracks smoother (0.62), edges a little rougher (0.82)
             terrainRough = mix(0.62, 0.82, saturate(smoothstep(0.30, 0.80, a0.x) * 0.6 + curbGrime * 0.3));
+        } else if (in.shell < -0.5 && !plainWhite && u.shadowColour.y > 0.5) {
+            // Road paint actually painted onto the tarmac: inherits the exact asphalt aggregate
+            // height, micro-normals, hairline cracks, tire-track wear and aggregate show-through.
+            float mpp = max(waterMpp, footprint * 0.7071);
+            float wMeso  = 1.0 - smoothstep(0.60, 2.60, mpp);
+            float wDet   = 1.0 - smoothstep(0.18, 0.68, mpp);
+            float wFine  = (1.0 - smoothstep(0.025, 0.10, mpp)) * 0.65;
+            float wMicro = (1.0 - smoothstep(0.010, 0.035, mpp)) * 0.45;
+            float eps = clamp(mpp * 1.2, 0.03, 0.30);
+            float4 a0 = zuriAsphaltEval(shoreP, wMeso, wDet, wFine, wMicro);
+            float au = zuriAsphaltEval(shoreP + float2(eps, 0.0), wMeso, wDet, wFine, wMicro).x;
+            float av = zuriAsphaltEval(shoreP + float2(0.0, eps), wMeso, wDet, wFine, wMicro).x;
+            // Underlying charcoal tarmac colour for chipped/worn paint show-through
+            float3 baseTarmac  = float3(0.115, 0.118, 0.125);
+            float3 asphaltCol  = mix(baseTarmac * 0.78, baseTarmac * 1.12, smoothstep(0.24, 0.78, a0.y));
+            asphaltCol *= (0.965 + 0.07 * a0.x) * (1.0 - 0.16 * a0.w);
+            // Tire-scuff & weathering mask: macro wheel-path wear + fine aggregate pitting
+            float macroWear = bakedSoft(shoreP * 0.36 + float2(9.1, -3.4));
+            float scuff = bakedSoftHP(shoreP, 3.0, float2(-6.2, 11.7));
+            float pit = smoothstep(0.56, 0.86, a0.x) * wFine;
+            float wear = saturate(smoothstep(0.42, 0.84, macroWear * 0.62 + scuff * 0.38) * 0.58 + pit * 0.28 + a0.w * 0.75);
+            // Subtle rubber/dust grime on the paint surface + aggregate grain
+            float3 paintCol = albedo * (0.92 + 0.09 * a0.x) * mix(float3(1.0), float3(0.84, 0.83, 0.81), macroWear * 0.45);
+            albedo = mix(paintCol, asphaltCol, wear * 0.72);
+            // Conforms to the road's micro-normals so light catches the tarmac grain through the paint
+            float3 ab = float3((au - a0.x) / eps, (av - a0.x) / eps, 0.0);
+            float abLen = length(ab);
+            if (abLen > 0.6) ab *= 0.6 / abLen;
+            n = normalize(n - ab * 0.10);
+            // Thermoplastic road paint: satin where intact (0.48), rougher where worn down to asphalt (0.76)
+            terrainRough = mix(0.48, 0.76, wear);
         } else if (!isBuildingFrag && !plainWhite && u.shadowColour.y > 0.5 && pattern == 27.0) {
             // Band-limited compacted Tanzanian laterite dirt road with smooth PBR micro-normals
             float mpp = max(waterMpp, footprint * 0.7071);
