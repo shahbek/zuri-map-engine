@@ -677,11 +677,12 @@ public nonisolated enum DioramaBakedShader {
         float cover = ((floor(hi)-floor(lo))*duty + min(fract(hi),duty)-min(fract(lo),duty))/w;
         return mix(saturate(cover), duty, smoothstep(0.48, 1.0, w));
     }
-    // Shared Slipway-terracotta (case 41) tactile helpers: smooth 4-edge pillowed bevel on N
-    // and two-scale organic wear/patina (micro grain + broad sun/moisture blotches).
+    // Shared Slipway-terracotta (case 41) tactile helpers: independent per-axis edge bevel on N
+    // (no X-shaped radial pillowing on rectangular bricks/shingles) and two-scale organic wear.
     static float3 bakedCushion(float3 N, float3 T, float3 S, float2 f, float strength, float r0, float r1) {
-        float cush = 1.0 - smoothstep(r0, r1, max(abs(f.x), abs(f.y)));
-        return normalize(N + (T * f.x + S * f.y) * (strength * (1.0 - cush)));
+        float bx = smoothstep(r0, r1, abs(f.x)) * (f.x < 0.0 ? -1.0 : 1.0);
+        float by = smoothstep(r0, r1, abs(f.y)) * (f.y < 0.0 ? -1.0 : 1.0);
+        return normalize(N + (T * bx + S * by) * strength);
     }
     static float bakedWear(float2 uv, float microFreq, float macroFreq, float microAmp, float macroAmp, float seed) {
         return (1.0 - microAmp * 0.5) + microAmp * bakedSoft(uv * microFreq)
@@ -715,8 +716,7 @@ public nonisolated enum DioramaBakedShader {
             float rowId=floor(v);
             float xs=id!=70 ? (x+0.5*fmod(rowId,2.0)) : x;
             float lap=bakedStrip(v,w.y/row,.095);
-            float join=bakedStrip(x,w.x/bay,.08);
-            if (id!=70) join=mix(join,bakedStrip(x+.5,w.x/bay,.08),bakedStrip(v*.5+.25,w.y/row*.5,.5));
+            float join=bakedStrip(xs,w.x/bay,.08);
             float fade=1.0-smoothstep(.16,.55,max(w.x/bay,w.y/row));
             float2 cell=float2(floor(xs),rowId), f=float2(fract(xs),fract(v))-0.5;
             float h1=bakedHash(cell), h2=bakedHash(cell+float2(17.0,3.0));
@@ -747,12 +747,11 @@ public nonisolated enum DioramaBakedShader {
             float bw=id==22 ? 2.0 : (id==20 ? 0.92 : 0.58);
             float bh=id==22 ? 2.0 : (id==20 ? 0.56 : 0.78);
             float x=u/bw, y=s/bh, wx=wu/bw, wy=ws/bh;
-            float joint=bakedStrip(x,wx,0.075);
-            if (id!=22) joint=mix(joint,bakedStrip(x+0.5,wx,0.075), bakedStrip(y*0.5+0.25,wy*0.5,0.5));
-            float lap=bakedStrip(y,wy,0.10);
-            float fade=1.0-smoothstep(.16,.55,max(wx,wy));
             float rowId=floor(y);
             float xs=id!=22 ? (x+0.5*fmod(rowId,2.0)) : x;
+            float joint=bakedStrip(xs,wx,0.075);
+            float lap=bakedStrip(y,wy,0.10);
+            float fade=1.0-smoothstep(.16,.55,max(wx,wy));
             float2 cell=float2(floor(xs),rowId), f=float2(fract(xs),fract(y))-0.5;
             float h1=bakedHash(cell), h2=bakedHash(cell+float2(17.0,3.0));
             float3 warmT=id==22 ? float3(1.05,1.02,0.96) : (id==67 ? float3(1.10,0.98,0.89) : float3(1.08,1.04,0.98));
@@ -763,8 +762,7 @@ public nonisolated enum DioramaBakedShader {
             a*=mix(float3(1.0),unit*wear,fade);
             float3 seamCol=id==22 ? float3(0.24,0.23,0.22) : a*float3(0.52,0.53,0.56);
             a=mix(a*(1.0-0.15*seam),mix(a,seamCol,seam*0.60),fade);
-            N=bakedCushion(N,T,S,f,(id==22 ? 0.22 : 0.28)*fade,id==22 ? 0.38 : 0.30,0.50);
-            N=normalize(N+S*(0.13*(bakedStrip(y-.06,wy,.09)-bakedStrip(y+.06,wy,.09))));
+            N=bakedCushion(N,T,S,f,(id==22 ? 0.22 : 0.28)*fade,id==22 ? 0.38 : 0.32,0.50);
         } else if (id==32 || id==65) {
             float pitch=id==32 ? 0.85 : 0.67;
             float x=u/pitch, w=wu/pitch, duty=id==32 ? .09 : .31;
@@ -807,15 +805,16 @@ public nonisolated enum DioramaBakedShader {
             float bh=tile ? .86 : 2.4, duty=tile ? .115 : .07;
             float y=s/bh, wy=ws/bh;
             float lap=bakedStrip(y,wy,duty);
-            float fade=1.0-smoothstep(.18,.58,max(tile ? w : wu/1.35,wy));
-            float2 cell=float2(floor(tile ? x : u/1.35),floor(y));
+            float sheetW=3.0*pitch;
+            float fade=1.0-smoothstep(.18,.58,max(tile ? w : wu/sheetW,wy));
+            float2 cell=float2(floor(tile ? (x+0.5) : (u/sheetW+0.5)),floor(y));
             float h1=bakedHash(cell), h2=bakedHash(cell+float2(17.0,3.0));
             float3 warmT=tile ? float3(1.11,0.97,0.87) : float3(1.07,1.01,0.94);
             float3 coolT=tile ? float3(0.85,0.78,0.79) : float3(0.90,0.92,0.97);
             float3 unit=mix(warmT,coolT,h1)*(0.93+0.14*h2);
             float wear=tile ? bakedWear(float2(u,s),2.1,0.32,0.09,0.07,9.0)
                             : (0.95+0.08*bakedSoft(float2(u*1.4,s*0.7))-0.07*smoothstep(0.55,0.82,bakedSoft(float2(u,s)*0.35+6.0)));
-            float sideLap=tile ? 0.0 : bakedStrip(u/1.35,wu/1.35,.03)*fade;
+            float sideLap=tile ? 0.0 : bakedStrip(u/sheetW+0.5,wu/sheetW,.03)*fade;
             float seam=max(lap,sideLap*0.65);
             a*=mix(float3(1.0),unit*wear,fade)*(1.0+(tile ? .075 : .055)*ridge);
             float3 lapCol=tile ? a*float3(0.52,0.45,0.41) : a*float3(0.56,0.48,0.44);
@@ -888,7 +887,18 @@ public nonisolated enum DioramaBakedShader {
             }
             constexpr sampler gs(filter::linear, mip_filter::linear, address::clamp_to_edge);
             float4 gc = groundColour.sample(gs, cuv, gradient2d(dgx, dgy));
-            if (gc.a > 0.3) albedo = bakedAlbedo(gc.rgb / gc.a, 0.0);
+            if (gc.a > 0.3) {
+                float3 tileGround = bakedAlbedo(gc.rgb / gc.a, 0.0);
+                // Feather the outer tile edge organically into the overview city's calm ground so
+                // baked tiles never show a hard rectangular border against the surrounding city.
+                if (u.shadowColour.y > 0.5) {
+                    float edgeNoise = (bakedSoft(cityQ * 0.04) - 0.5) * 14.0;
+                    float edgeMix = smoothstep(0.0, 28.0, edgeDist + edgeNoise);
+                    float3 overviewGround = bakedAlbedo(night ? float3(0.24, 0.27, 0.33) : float3(0.90, 0.90, 0.87), 0.0);
+                    tileGround = mix(overviewGround, tileGround, edgeMix);
+                }
+                albedo = tileGround;
+            }
         }
         bool plainWhite = bakedPlainWhite(in, pattern, albedo, u);
         bool whitePart = plainWhite && (in.shell > 0.5 || in.building > 0.5);
